@@ -25,6 +25,7 @@ import textwrap
 import time
 import types
 import unittest
+from fractions import Fraction
 from pathlib import Path
 from unittest import mock
 
@@ -325,7 +326,8 @@ class TestPreflightOffTheCard(unittest.TestCase):
     """On a host without the card every card check fails, and each is named."""
 
     WANT = ("NVDEC cannot decode", "hevc_cuvid to system memory", "CUDA is not available",
-            "no hevc_nvenc encoder", "NVENC was not tried")
+            "no hevc_nvenc encoder", "NVENC was not tried",
+            "the clip's frame rate could not be read")
 
     def test_no_nvdec_is_an_error(self):
         with self.assertRaisesRegex(vb.BenchError, "NVDEC"):
@@ -410,7 +412,7 @@ class TestPreflightOffTheCard(unittest.TestCase):
             code, out, _err = _run_main([clip, "--report", report, "--variants", "new",
                                          "--out-dir", td], _fake_pynvml())
             self.assertFalse(os.path.exists(report))
-        self.assertIn("FAILED preflight: 4 check(s) failed", code)
+        self.assertIn("FAILED preflight: 5 check(s) failed", code)
         self.assertIn("Tesla V100-PCIE-16GB (GPU-fake-0), driver 580.178.04", out)
 
 
@@ -941,7 +943,9 @@ def convert(clip, out, **kw):
            enc_sessions=kw.get("enc_sessions") or 3, levelling=kw["levelling"],
            single_pass=kw["single_pass"], seam_flow=kw["seam_flow"],
            seam_engine=kw.get("seam_engine") or "gpu",
-           seam_morph=kw.get("seam_morph", "legacy"))
+           seam_morph=kw.get("seam_morph", "legacy"),
+           seam_threads=kw.get("seam_threads", 0),
+           seam_compile=bool(kw.get("seam_compile")) and not NO_COMPILE)
     Path(out).write_bytes(b"x" * 4096)
     profile.publish(p.finish(), profile.memory_report(None))
     if LEFT:
@@ -956,6 +960,53 @@ HANG = "--child" in sys.argv and sys.argv[sys.argv.index("--child") + 1] in os.e
 # SHIM_LEAVES=name: every conversion leaves a thread of that name running
 LEFT = os.environ.get("SHIM_LEAVES")
 
+# SHIM_NO_COMPILE=1: the seam kernels are not compiled, whatever is asked for
+NO_COMPILE = bool(os.environ.get("SHIM_NO_COMPILE"))
+
+# SHIM_CHECK_DIFFERS=n: the two engines of a check differ in n luma codes
+DIFFERS = int(os.environ.get("SHIM_CHECK_DIFFERS", "0"))
+
+def decode_probe(clip, frames, start, fmt, progress=None):
+    """The decode probe's stand-in: a real profile of the decode stages alone."""
+    p = profile.Profile(mode="events", warmup=1)
+    for i in range(frames):
+        p.frame_begin()
+        with p.stage("decode.nvdec"):
+            time.sleep(0.01)
+        with p.stage("main.idle"):
+            time.sleep(0.01)
+        p.frame_end()
+        if progress:
+            progress(i + 1, frames)
+    p.note(device="none (decode only)", codec="none", decode=fmt, probe="decode")
+    rep = p.finish()
+    return {{"profile": rep, "memory": profile.memory_report(None), "total_s": 0.1,
+            "table": profile.format_table(rep), "out_bytes": 0, "threads_left": []}}
+
+def check(name, clip, frames, start, fmt, applied, production=None, progress=None,
+          n_check=vb.CHECK_FRAMES):
+    """The check's stand-in: the comparison's shape; like the conversion's, it
+    never touches a harness switch."""
+    over = vb.VARIANTS[name][1]
+    for i in range(frames):
+        time.sleep(0.01)
+        if progress:
+            progress(i + 1, frames)
+    def plane(of, differ):
+        return {{"differ": differ, "of": of, "max": int(differ > 0), "over_1": 0, "over_4": 0,
+                "mean_where": float(differ > 0), "rows": [1900, 1930] if differ else None,
+                "frames": 2, "frames_differ": int(differ > 0)}}
+    side = {{"pre": 3.25, "post": 1.5, "flow_frames": 2}}
+    return {{"check": {{"frames": 2, "step": 2,
+                      "planes": {{"Y": plane(2000, DIFFERS), "UV": plane(1000, 0)}},
+                      "planes_self": {{"Y": plane(2000, 0), "UV": plane(1000, 0)}},
+                      "mismatch": {{"ref": side, "alt": side}},
+                      "options": {{"seam_threads": over.get("seam_threads", 0),
+                                  "seam_compile": bool(over.get("seam_compile"))
+                                  and not NO_COMPILE}},
+                      "seam_compile_error": "no compiler here" if NO_COMPILE else None}},
+            "memory": profile.memory_report(None), "total_s": 0.1, "threads_left": []}}
+
 def waiting_for_a_frame():
     threading.Event().wait()
 
@@ -965,6 +1016,8 @@ def hang_like_run_2():
     time.sleep(600)
 
 video.convert = convert
+vb.run_decode_probe = decode_probe
+vb.run_check = check
 vb._decode_probe = lambda clip, want=None: want or "cuda"
 vb._need_cuda = lambda: None
 vb.child_preflight = lambda clip, names: {{
@@ -1003,8 +1056,17 @@ class TestWholeRun(unittest.TestCase):
             logs = {p.name: p.read_text() for p in Path(td, "report_logs").iterdir()}
         self.assertEqual(code, 1, err)
         self.assertEqual(left, [])                        # each output removed again
-        ok = [n for n in vb.VARIANTS if n not in ("new_dp16", "new_p010")]
+        # the stand-ins never touch a harness switch: those four variants fail
+        ok = [n for n in vb.VARIANTS
+              if n not in ("new_dp16", "new_p010", "new_blur_matrix", "check_blur")]
+        checks = [n for n in ok if n.startswith("check_")]
+        self.assertEqual(checks, ["check_threads", "check_compile"])
         for name in ok:
+            if name in checks:
+                self.assertIn(f"v100_bench: {name}: Y 0 of 2000 codes differ (max 0); "
+                              "UV 0 of 1000 codes differ (max 0)", out)
+                self.assertIn(f"| `{name}` | a check: see its section |", report)
+                continue
             self.assertRegex(out, rf"v100_bench: {name}: \d+\.\d\d fps")
             self.assertRegex(report, rf"\| `{name}` \| \d+\.\d\d \| \d+\.\d \|")
         # the job's log alone carries every variant's figures
@@ -1025,7 +1087,29 @@ class TestWholeRun(unittest.TestCase):
         self.assertIn("with an exception raised in it after frame 2: `convert()` raised it "
                       "0.000 s later, with 0 of its threads still alive", report)
         self.assertIn("| NVENC sessions open (NVML, most seen) | 3 | 3 |", report)
-        self.assertIn("| this report | complete: 11 variants, 2 failed |", report)
+        self.assertIn(f"| this report | complete: {len(vb.VARIANTS)} variants, 4 failed |",
+                      report)
+        # the new options are checked against what the conversion says it ran with
+        self.assertEqual(by["new_t2"]["profile"]["config"]["seam_threads"], 2)
+        self.assertIs(by["new_compile"]["profile"]["config"]["seam_compile"], True)
+        # the decode probe: a profile, no output, and no encoder expected of it
+        self.assertEqual(by["probe_decode"]["out_bytes"], 0)
+        self.assertEqual(by["probe_decode"]["switches"], [["probe", "decode"]])
+        self.assertIn("main.idle", by["probe_decode"]["profile"]["stages"])
+        # a check: numbers only, in the job's log and in the report
+        ck = by["check_threads"]["check"]
+        self.assertEqual((ck["planes"]["Y"]["differ"], ck["options"]["seam_threads"]), (0, 2))
+        self.assertIn("2 frames compared (every 2th of the run), as 10-bit codes.", report)
+        self.assertIn("| Y | 0 | 2000 | 0.0000 % | 0 of 2 | 0 | 0.0 | 0 | 0 | none |", report)
+        self.assertIn("| UV, default engine run twice | 0 | 1000 | 0.0000 % |", report)
+        self.assertIn("| default | 3.250 | 1.500 | 2 |", report)
+        self.assertIn("check_blur: the harness switch blur_matrix_max=4096 was never reached",
+                      err)
+        self.assertIn("new_blur_matrix: the harness switch blur_matrix_max=4096 was never "
+                      "reached", err)
+        # steady state: the clip's rate is not known to the stand-in preflight
+        self.assertIn("## Steady state", report)
+        self.assertIn("The clip's frame rate could not be read.", report)
         # every child's whole log is kept beside the report, and a failure's is printed
         self.assertEqual(sorted(logs), sorted(f"{n}.log" for n in ("preflight", *vb.VARIANTS)))
         self.assertIn(f"| each variant's whole log | `{Path(td).resolve() / 'report_logs'}` |",
@@ -1034,7 +1118,7 @@ class TestWholeRun(unittest.TestCase):
         self.assertIn("new_dp16: the harness switch dp_block=16 was never reached", err)
         self.assertIn("new_p010: decode did not run on NVDEC as 'p010le'", err)
         self.assertIn("the harness switch decode='p010le' was never reached", err)
-        self.assertEqual(report.count("| failed |"), 2)
+        self.assertEqual(report.count("| failed |"), 4)
         self.assertIn("## Failures", report)
         self.assertIn("profile mode `sync`", report)
         self.assertIn(f"source digest `{vb.code_id()}`", report)
@@ -1118,6 +1202,40 @@ class TestWholeRun(unittest.TestCase):
         self.assertIn("NVML could not read 'dec' on this driver/container "
                       "(NVMLError: Not Supported)", err)
         self.assertIn("| `new` | failed |", report)
+
+    def test_a_check_that_is_not_the_one_asked_for_fails(self):
+        """Engines that must agree and do not; a compile that did not happen."""
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.dict(os.environ, {"SHIM_CHECK_DIFFERS": "7", "SHIM_NO_COMPILE": "1"}):
+            code, out, err, report = self._run(
+                td, ["--variants", "check_threads", "check_compile", "new_compile", "new_t2",
+                     "--out-dir", td], _fake_pynvml())
+        self.assertEqual(code, 1)
+        self.assertIn("check_threads FAILED: Y: 7 of 2000 codes differ (max 1) where the two "
+                      "engines must give the same output (the default engine run twice: 0 "
+                      "differ, max 0)", err)
+        self.assertIn("check_compile FAILED: seam_compile ran as False, the variant asked for "
+                      "True (no compiler here)", err)
+        self.assertIn("new_compile FAILED: seam_compile ran as False, the variant asked for "
+                      "True", err)
+        self.assertRegex(out, r"v100_bench: new_t2: \d+\.\d\d fps")
+        self.assertIn("| this report | complete: 4 variants, 3 failed |", report)
+
+    def test_only_the_named_files_are_kept(self):
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = os.path.join(td, "out")
+            code, out, err, report = self._run(
+                td, ["--variants", "baseline", "new", "new_corrected", "probe_decode",
+                     "--keep-only", "new", "new_corrected", "--out-dir", out_dir],
+                _fake_pynvml())
+            left = sorted(os.listdir(out_dir))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(left, ["v100_bench_new.mp4", "v100_bench_new_corrected.mp4"])
+        self.assertIn("converted files kept in", out)
+        self.assertIn("(new, new_corrected)", out)
+        # the probe decodes and nothing else: no encoder is expected of it
+        self.assertRegex(out, r"v100_bench: probe_decode: \d+\.\d\d fps")
+        self.assertRegex(report, r"\| `probe_decode` \| \d+\.\d\d \|")
 
     def test_a_clean_run_exits_zero_and_keeps_files_when_asked(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1294,6 +1412,171 @@ class TestReport(unittest.TestCase):
         self.assertIn("NVENC sessions open on the card: at most 4 at once (1 samples).", text)
 
 
+class TestChecks(unittest.TestCase):
+    """What a ``check_*`` variant measures, and what it is failed for."""
+
+    @staticmethod
+    def _plane(differ=0, most=0, of=1000):
+        return {"differ": differ, "of": of, "max": most, "mean_where": float(most),
+                "rows": [10, 12] if differ else None, "over_1": 0, "over_4": 0,
+                "frames": 3, "frames_differ": min(differ, 3)}
+
+    def _check(self, y=(0, 0), own=(0, 0), **options):
+        return {"frames": 3, "step": 150, "planes": {"Y": self._plane(*y), "UV": self._plane()},
+                "planes_self": {"Y": self._plane(*own), "UV": self._plane()},
+                "mismatch": {"ref": {"pre": 41.0, "post": 30.5, "flow_frames": 3},
+                             "alt": {"pre": 41.0, "post": 30.25, "flow_frames": 2}},
+                "options": options, "seam_compile_error": None}
+
+    def test_codes_are_compared_as_10_bit(self):
+        a = np.full((6, 8), 512 << 6, np.uint16)
+        b = a.copy()
+        self.assertEqual(vb._code_diff(a, b), {"differ": 0, "of": 48, "max": 0, "mean_where": 0.0,
+                                               "rows": None, "over_1": 0, "over_4": 0})
+        b[2, 1] += 1 << 6                                 # one code
+        b[4, 5] -= 6 << 6                                 # six codes, the other way
+        b[4, 6] += 2 << 6
+        b[0, 0] += 1                                      # below the 10 bits: not a code
+        d = vb._code_diff(a, b)
+        self.assertEqual(d, {"differ": 3, "of": 48, "max": 6, "mean_where": 3.0,
+                             "rows": [2, 4], "over_1": 2, "over_4": 1})
+        # frames are added up: counts summed, the largest kept, the rows widened
+        b2 = a.copy()
+        b2[5, 0] += 9 << 6
+        tot = vb._merge_diff(None, d)
+        tot = vb._merge_diff(tot, vb._code_diff(a, a))
+        tot = vb._merge_diff(tot, vb._code_diff(a, b2))
+        tot.pop("_sum")
+        self.assertEqual(tot, {"differ": 4, "of": 144, "max": 9, "mean_where": 4.5,
+                               "rows": [2, 5], "over_1": 3, "over_4": 2, "frames": 3,
+                               "frames_differ": 2})
+
+    def test_engines_that_must_match(self):
+        ok = self._check(seam_threads=2, seam_compile=False)
+        self.assertEqual(vb.check_problems("check_threads", ok), [])
+        # one code anywhere is a failure where the card is deterministic...
+        bad = vb.check_problems("check_threads", self._check(y=(1, 1), seam_threads=2))
+        self.assertEqual(len(bad), 1)
+        self.assertIn("Y: 1 of 1000 codes differ (max 1) where the two engines must give the "
+                      "same output (the default engine run twice: 0 differ, max 0)", bad[0])
+        # ... and where it is not (MPS: the same kernels differ run to run), the
+        # variant may differ by what the default engine differs from itself by
+        noisy = self._check(y=(500, 1), own=(430, 1), seam_threads=2)
+        self.assertEqual(vb.check_problems("check_threads", noisy), [])
+        self.assertEqual(len(vb.check_problems(
+            "check_threads", self._check(y=(500, 2), own=(430, 1), seam_threads=2))), 1)
+        self.assertEqual(len(vb.check_problems(
+            "check_threads", self._check(y=(900, 1), own=(430, 1), seam_threads=2))), 1)
+        # the engine must have run as the variant says
+        self.assertEqual(vb.check_problems("check_threads", self._check(seam_threads=0)),
+                         ["seam_threads ran as 0, the variant asked for 2"])
+
+    def test_a_compile_that_did_not_happen_is_named(self):
+        c = self._check(y=(40, 2), seam_compile=False)
+        c["seam_compile_error"] = "RuntimeError: no C compiler"
+        self.assertEqual(vb.check_problems("check_compile", c),
+                         ["seam_compile ran as False, the variant asked for True "
+                          "(RuntimeError: no C compiler)"])
+        # differences are what this check is for: reported, not failed
+        self.assertEqual(vb.check_problems("check_compile",
+                                           self._check(y=(40, 2), seam_compile=True)), [])
+        self.assertEqual(vb.check_problems("check_blur", self._check(y=(40, 2))), [])
+
+    def test_the_table(self):
+        text = "\n".join(vb.check_table(self._check(y=(40, 2), seam_compile=True)))
+        self.assertIn("3 frames compared (every 150th of the run), as 10-bit codes.", text)
+        self.assertIn('`{"seam_compile": true}`', text)
+        self.assertIn("| Y | 40 | 1000 | 4.0000 % | 3 of 3 | 2 | 2.0 | 0 | 0 | 10 to 12 |", text)
+        self.assertIn("| UV | 0 | 1000 | 0.0000 % | 0 of 3 | 0 | 0.0 | 0 | 0 | none |", text)
+        self.assertIn("| Y, default engine run twice | 0 | 1000 |", text)
+        self.assertIn("| default | 41.000 | 30.500 | 3 |", text)
+        self.assertIn("| the variant's | 41.000 | 30.250 | 2 |", text)
+        self.assertIn("10-bit codes", text)
+
+    def test_a_check_in_the_report_and_the_log_line(self):
+        res = {"check": self._check(seam_threads=2), "memory": {"peak_rss_mib": 5000.0},
+               "total_s": 61.5, "switches": [["probe", "check"]]}
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "report.md"
+            vb.write_report(path, TestReport.HEAD, dict(TestReport.PRE, clip_fps=29.97),
+                            [{"name": "check_threads", "res": res, "samples": [{"sm": 5.0}],
+                              "tail": ""}], [])
+            text = path.read_text()
+        self.assertIn("| `check_threads` | a check: see its section |", text)
+        self.assertIn("61.5 s in all, 1 NVML samples.", text)
+        self.assertIn("| Y | 0 | 1000 | 0.0000 % |", text)
+        self.assertIn("The clip is 29.97 fps: real time is 33.4 ms a frame.", text)
+        line = json.loads(vb.result_line("check_threads", res, [])[len(vb.RESULT_PREFIX):])
+        self.assertEqual(line["check"]["planes"]["Y"]["differ"], 0)
+        self.assertNotIn("nvml_steady", line)
+
+    @unittest.skipIf(torch is None, "torch not installed")
+    def test_blur_switch_on_a_real_seam_stack(self):
+        from tests.test_seam_gpu import _seam
+        applied = []
+        with mock.patch.object(seam_gpu.SeamGpu, "__init__", seam_gpu.SeamGpu.__init__):
+            sw = {"blur_matrix_max": 4096}
+            vb.apply_switches(sw, applied)
+            self.assertEqual(len(vb.switch_problems(sw, applied)), 1)
+            s, _ = _seam()
+            self.assertEqual(vb.switch_problems(sw, applied), [])
+            # a check sets it on one of its two engines itself: nothing is patched
+            before = seam_gpu.SeamGpu.__init__
+            vb.apply_switches({"probe": "check", "blur_matrix_max": 4096}, [])
+            self.assertIs(seam_gpu.SeamGpu.__init__, before)
+        self.assertEqual(s.blur_matrix_max, 4096)
+        self.assertEqual(_seam()[0].blur_matrix_max, seam_gpu._BLUR_MATRIX_MAX)
+        # the blur it switches between gives the same picture either way
+        x = torch.from_numpy(np.random.default_rng(2).uniform(
+            0, 1, (1, 1, 48, 2048)).astype(np.float32))
+        ref = _seam()[0].blur(x, sx=3.0, sy=2.0)
+        self.assertLess(float((s.blur(x, sx=3.0, sy=2.0) - ref).abs().max()), 1e-5)
+
+
+class TestSteadyState(unittest.TestCase):
+    def test_only_the_measured_frames_count(self):
+        samples = [{"sm": 0.0}, {"sm": 1.0, "frame": 0}, {"sm": 2.0, "frame": 29},
+                   {"sm": 60.0, "frame": 30}, {"sm": 80.0, "frame": 449},
+                   {"sm": 3.0, "frame": 450}]
+        self.assertEqual([s["sm"] for s in vb.steady(samples, 450)], [60.0, 80.0])
+        self.assertEqual([s["sm"] for s in vb.steady(samples, 450, 0)], [1.0, 2.0, 60.0, 80.0])
+        self.assertEqual(vb.steady([{"sm": 1.0}], 450), [])
+
+    def test_the_log_line_and_the_report_use_the_profile_warm_up(self):
+        res = json.loads(json.dumps(_real_result(seam_engine="gpu")))
+        p = res["profile"]
+        self.assertEqual((p["frames"], p["warmup_frames"]), (4, 1))
+        samples = [{"sm": 5.0, "dec": 1.0}, {"sm": 10.0, "dec": 50.0, "frame": 0},
+                   {"sm": 40.0, "dec": 90.0, "frame": 1}, {"sm": 60.0, "dec": 100.0, "frame": 3},
+                   {"sm": 20.0, "dec": 2.0, "frame": 4}]
+        line = json.loads(vb.result_line("new", res, samples)[len(vb.RESULT_PREFIX):])
+        self.assertEqual(line["nvml_steady"]["sm"], {"mean": 50.0, "max": 60.0, "n": 2})
+        self.assertEqual(line["nvml_steady"]["dec"], {"mean": 95.0, "max": 100.0, "n": 2})
+        self.assertEqual(line["nvml"]["sm"]["n"], 5)
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "report.md"
+            vb.write_report(path, TestReport.HEAD, dict(TestReport.PRE, clip_fps=29.97),
+                            [{"name": "new", "res": res, "samples": samples, "tail": ""}], [])
+            text = path.read_text()
+        self.assertIn("The clip is 29.97 fps: real time is 33.4 ms a frame.", text)
+        self.assertIn(f"| `new` | {p['fps']:.2f} | {p['fps'] / 29.97:.2f} | 50 / 60 | "
+                      "unreadable | 95 / 100 | unreadable | 2 |", text)
+
+    def test_the_clip_rate(self):
+        with tempfile.TemporaryDirectory() as td:
+            clip = os.path.join(td, "clip.mp4")
+            with av.open(clip, "w") as out:
+                vs = out.add_stream("mpeg4", rate=Fraction(30000, 1001))
+                vs.width, vs.height, vs.pix_fmt = 64, 64, "yuv420p"
+                for _ in range(5):
+                    fr = av.VideoFrame.from_ndarray(np.zeros((64, 64, 3), np.uint8), "rgb24")
+                    out.mux(vs.encode(fr))
+                out.mux(vs.encode())
+            self.assertEqual(vb.clip_rate(clip), 29.97)
+        with self.assertRaises(Exception):
+            vb.clip_rate("/nonexistent/clip.OSV")
+
+
 class TestCommandLine(unittest.TestCase):
     def test_code_id(self):
         code, out, _err = _run_main(["--code-id"], None)
@@ -1304,6 +1587,8 @@ class TestCommandLine(unittest.TestCase):
     def test_bad_arguments_are_refused_before_anything_runs(self):
         for argv in (["clip.OSV"], ["--report", "r.md"],
                      ["clip.OSV", "--report", "r.md", "--variants", "new", "newish"],
+                     ["clip.OSV", "--report", "r.md", "--variants", "new", "--keep-only",
+                      "new_corrected"],
                      ["clip.OSV", "--report", "r.md", "--frames", "0"],
                      ["clip.OSV", "--report", "r.md", "--timeout", "0"],
                      ["clip.OSV", "--report", "r.md", "--stall", "-1"]):
@@ -1318,8 +1603,15 @@ class TestCommandLine(unittest.TestCase):
         self.assertEqual(vb.variant_timeout(1800), 1950.0)
         self.assertLessEqual(vb.FIRST_FRAME_S, vb.VARIANT_TIMEOUT_S)
         self.assertLess(vb.STALL_S, vb.FIRST_FRAME_S)
-        # every variant hanging at frame 30, as five did: --all in well under an hour
-        self.assertLess(len(vb.VARIANTS) * (60 + vb.STALL_S + vb.DUMP_WAIT_S), 3600 * 0.75)
+        # a variant hanging at frame 30, as five did, costs about three minutes; all 26
+        # doing so (the worst --all that still starts its frames) an hour and a half at most
+        self.assertLess(60 + vb.STALL_S + vb.DUMP_WAIT_S, 200)
+        self.assertEqual(len(vb.VARIANTS), 26)
+        self.assertLess(len(vb.VARIANTS) * (60 + vb.STALL_S + vb.DUMP_WAIT_S), 3600 * 1.5)
+        # a variant that compiles the seam kernels gets longer, to its first frame and in all
+        self.assertEqual(vb.compile_extra("new"), 0.0)
+        self.assertEqual(vb.compile_extra("new_compile_t2"), vb.COMPILE_EXTRA_S)
+        self.assertEqual(vb.compile_extra("check_compile"), vb.COMPILE_EXTRA_S)
 
     def test_folders(self):
         with tempfile.TemporaryDirectory() as td:
