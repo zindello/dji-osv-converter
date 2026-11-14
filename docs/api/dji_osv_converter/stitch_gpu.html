@@ -100,6 +100,9 @@
                                 <a class="function" href="#GpuStitcher.input_pool">input_pool</a>
                         </li>
                         <li>
+                                <a class="function" href="#GpuStitcher.abandon_async">abandon_async</a>
+                        </li>
+                        <li>
                                 <a class="function" href="#GpuStitcher.stitch_yuv_async">stitch_yuv_async</a>
                         </li>
                 </ul>
@@ -463,6 +466,28 @@ blend only.</p>
             <div class="docstring"><p>A pinned staging pool for the decoder to fill (CUDA p010 path only).</p>
 
 <p>Pass its <code>alloc</code> to <code>iter_pairs</code>; None where it wouldn't help.</p>
+</div>
+
+
+                            </div>
+                            <div id="GpuStitcher.abandon_async" class="classattr">
+                                <div class="attr function">
+            
+        <span class="def">def</span>
+        <span class="name">abandon_async</span><span class="signature pdoc-code condensed">(<span class="param"><span class="bp">self</span></span><span class="return-annotation">) -> <span class="kc">None</span>:</span></span>
+
+        
+    </div>
+    <a class="headerlink" href="#GpuStitcher.abandon_async"></a>
+    
+            <div class="docstring"><p>After a failed conversion: wait for the device, forget the D2H slots.</p>
+
+<p>Frames of the failed run that were never released still hold pinned
+slots of the pool; this stitcher is kept for the next file
+(<code>reuse</code>), which would find the pool short and wait on it forever
+(<code>st.wait_slot</code>). The next <code><a href="#GpuStitcher.stitch_yuv_async">stitch_yuv_async</a></code> builds a fresh pool
+and stream. The device is synchronised first, so no copy is still
+writing into a slot when its memory goes.</p>
 </div>
 
 

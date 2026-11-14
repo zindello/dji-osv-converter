@@ -40,6 +40,12 @@
                                 <a class="variable" href="#Profile.enabled">enabled</a>
                         </li>
                         <li>
+                                <a class="variable" href="#Profile.MAX_PENDING_FRAMES">MAX_PENDING_FRAMES</a>
+                        </li>
+                        <li>
+                                <a class="variable" href="#Profile.MAX_FAULTS">MAX_FAULTS</a>
+                        </li>
+                        <li>
                                 <a class="variable" href="#Profile.mode">mode</a>
                         </li>
                         <li>
@@ -189,6 +195,16 @@ everything downstream idles.</p>
 <p>The first frames of a conversion (warm-up: kernel compilation, pool
 allocation, encoder start) are excluded from the per-frame figures; see
 <code>constants.PROFILE_WARMUP_FRAMES</code>.</p>
+
+<p><strong>The profile never takes a conversion down.</strong> Nothing here raises into the
+pipeline and nothing here waits on the device before <code><a href="#Profile.finish">Profile.finish()</a></code>:
+a CUDA event is read only once <code>query()</code> says the device has passed it
+(<code>elapsed_time</code> raises for one it has not), and a frame's GPU segments are
+simply filed under warm-up or not when they resolve, however late that is.
+If a profile call fails anyway, the failure is logged, listed under
+<code>"faults"</code> in the report, and - if it was the GPU timeline - the <code>gpu</code>
+figures are dropped rather than reported half-measured; the host timings and
+the conversion carry on.</p>
 </div>
 
                 
@@ -229,6 +245,30 @@ allocation, encoder start) are excluded from the per-frame figures; see
         
     </div>
     <a class="headerlink" href="#Profile.enabled"></a>
+    
+    
+
+                            </div>
+                            <div id="Profile.MAX_PENDING_FRAMES" class="classattr">
+                                <div class="attr variable">
+            <span class="name">MAX_PENDING_FRAMES</span>        =
+<span class="default_value">120</span>
+
+        
+    </div>
+    <a class="headerlink" href="#Profile.MAX_PENDING_FRAMES"></a>
+    
+    
+
+                            </div>
+                            <div id="Profile.MAX_FAULTS" class="classattr">
+                                <div class="attr variable">
+            <span class="name">MAX_FAULTS</span>        =
+<span class="default_value">8</span>
+
+        
+    </div>
+    <a class="headerlink" href="#Profile.MAX_FAULTS"></a>
     
     
 
@@ -356,7 +396,8 @@ named after the stage when the block exits.</p>
     </div>
     <a class="headerlink" href="#Profile.frame_end"></a>
     
-            <div class="docstring"><p>Close the frame: count it and resolve finished GPU segments.</p>
+            <div class="docstring"><p>Close the frame: count it and resolve the GPU segments the device
+has finished. Never waits on the device and never raises.</p>
 </div>
 
 
@@ -372,6 +413,10 @@ named after the stage when the block exits.</p>
     <a class="headerlink" href="#Profile.finish"></a>
     
             <div class="docstring"><p>Close the profile and return the report dictionary.</p>
+
+<p>The one place the device is waited on (events mode on CUDA), so the
+last frames' events can be read. <code>"faults"</code> appears in the report
+only if a profile call failed during the run.</p>
 </div>
 
 
