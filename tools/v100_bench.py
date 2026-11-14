@@ -27,6 +27,12 @@ Variants (the first three are the comparison PERFORMANCE.md asks for):
 
 and with ``--all`` (or named in ``--variants``):
 
+  new_fault      the new default with an exception raised inside the conversion
+                 (in its progress callback, past the profile's warm-up):
+                 ``convert()`` must raise it within seconds and leave no
+                 thread behind, and the same conversion must then run in the
+                 same process, as the next file would in the osv worker. The
+                 figures reported are that second conversion's.
   new_dp16       dynamic-seam block of 16 columns instead of 64 on CUDA
   new_corrected  seam_morph="corrected" (opt-in look change)
   new_p010       decode through hevc_cuvid to system memory instead of to the device
@@ -40,9 +46,38 @@ CUDA and a kernel on the card, the ``hevc_nvenc`` encoder, and 8K 10-bit
 frames through it. A variant then fails if its profile shows a decode path
 other than NVDEC, an encoder other than ``hevc_nvenc`` or a device other
 than CUDA, if a harness switch it asked for was never reached, if NVML gave
-no sample or saw no decode or encode activity, or if it runs past
-``--timeout``. Every output file is written under ``--out-dir`` and removed
-again (that one file, by its path) unless ``--keep`` is given.
+no sample or saw no decode or encode activity, if the conversion left a
+thread of its own running, or if it runs past ``--timeout``, produces no
+first frame in five minutes or makes no progress for ``--stall`` seconds
+after it. Every output file is written under ``--out-dir`` and removed again
+(that one file, by its path) unless ``--keep`` is given.
+
+A run keeps its evidence:
+
+- Every child's whole log is written, as the child runs, to a folder beside
+  the report (``<report name>_logs/<variant>.log``).
+- A variant that is stuck gets its threads' stacks written into that log
+  before it is killed: the kernel's view of each native thread where
+  ``/proc`` gives it, then every Python thread's stack (``faulthandler``, on
+  a signal from this process). What it had already reported is kept: a
+  child that wrote an error and then would not exit is reported with that
+  error.
+- The end of the log of every failed variant is printed and goes into the
+  report, and each variant's figures are printed as one
+  ``v100_bench-result: {json}`` line, so the job's own log carries them.
+- The report is written before the first variant and again after each one
+  (whole each time, never half-written), and says how far the run got. A
+  benchmark that is asked to stop (SIGTERM) first gets the running child's
+  stacks, as above, and marks the report; one that is killed outright still
+  leaves the report and the logs as they stood.
+- A child leaves with ``os._exit`` once its result is on disk: the
+  measurement is over, and an interpreter shutting down with CUDA, NVDEC and
+  NVENC open is not something to wait on.
+
+With the default limits a variant that hangs costs about two minutes past
+its last frame (five if it never produced one), so ``--all`` ends inside an
+hour whatever fails, and in about half an hour if every variant hangs a
+second into its frames, as five did on the V100.
 """
 
 from __future__ import annotations
@@ -54,6 +89,7 @@ import json
 import os
 import platform
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -66,8 +102,23 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 SAMPLE_S = 0.5
-PREFLIGHT_TIMEOUT_S = 900.0       # the probes take seconds; this only bounds a hang
-VARIANT_TIMEOUT_S = 1800.0        # 450 frames at 4.5 fps plus set-up is under 200 s
+PREFLIGHT_TIMEOUT_S = 300.0       # the probes take seconds; this only bounds a hang
+# One variant's limit. On the V100, 450 frames took 84 s (13.6 fps, sync
+# mode) and 155 s (4.3 fps) in all; a longer run gets a second a frame.
+VARIANT_TIMEOUT_S = 600.0
+VARIANT_S_PER_FRAME = 1.0
+VARIANT_SETUP_S = 150.0
+STALL_S = 120.0                   # once frames are coming: none for this long is a hang
+FIRST_FRAME_S = 300.0             # and no first frame after this long is one too
+DUMP_WAIT_S = 3.0                 # for a stuck child to write its stacks before the kill
+TAIL_LINES = 25
+TAIL_LINES_FAILED = 400           # a failure's log: the traceback and every thread's stack
+RESULT_PREFIX = "v100_bench-result: "
+STUCK_SIGNAL = getattr(signal, "SIGUSR1", None)
+FAULT_FRAME = 45                  # past the profile's warm-up (30), where run 2 died
+FAULT_RETURN_S = 10.0             # convert() must raise the injected error within this
+FAULT_PAUSE_S = 2.0               # NVML is watched for this long after the failure, twice
+OWN_THREADS = "osv-"              # every thread the converter starts is named so
 
 # Josh's production settings (offcuts' 360 converter); every variant starts here.
 PRODUCTION = dict(levelling="rocksteady_horizon", width=7680, height=3840, bit10=True,
@@ -85,6 +136,8 @@ VARIANTS = {
                       {"seam_engine": "cpu", "profile": "sync"}, {}),
     "ref_static": ("plain levelling, two-pass, seam off (the 28 fps layout of August)",
                    {"levelling": "plain", "single_pass": False, "seam_flow": False}, {}),
+    "new_fault": ("new default, an exception injected mid-run, then the same conversion "
+                  "again in the same process (its figures)", {}, {"fault_frame": FAULT_FRAME}),
     "new_dp16": ("new default, dynamic-seam block 16", {}, {"dp_block": 16}),
     "new_corrected": ("new default, seam_morph=corrected (opt-in look change)",
                       {"seam_morph": "corrected"}, {}),
@@ -93,7 +146,7 @@ VARIANTS = {
     "new_enc1": ("new default, one NVENC session", {"enc_sessions": 1}, {}),
 }
 DEFAULT = ["baseline", "new", "new_seam_off", "new_sync", "baseline_sync", "ref_static"]
-SWITCHES = ("decode", "dp_block")
+SWITCHES = ("decode", "dp_block", "fault_frame")
 
 # What the harness reaches into the package for, by name: checked in the
 # preflight, so a rename is reported before the card's time is spent.
@@ -347,16 +400,47 @@ def apply_switches(sw: dict, applied: list) -> None:
 
 def switch_problems(sw: dict, applied: list) -> list[str]:
     """Switches a variant asked for that the conversion never reached."""
-    want = [(k, int(v) if k == "dp_block" else v) for k, v in sw.items()]
+    want = [(k, int(v) if k in ("dp_block", "fault_frame") else v) for k, v in sw.items()]
     return [f"the harness switch {k}={v!r} was never reached by the conversion"
             for k, v in want if (k, v) not in applied]
 
 
+def progress_writer(path: str | None, every: float = 1.0):
+    """A ``convert(progress=...)`` callback that keeps the frame count in a file.
+
+    The parent reads it to tell a variant that is still producing frames
+    from one that has stopped (``--stall``). At most one small write a
+    second; never raises into the conversion.
+    """
+    if not path:
+        return None
+    last = [0.0]
+
+    def progress(done, total):
+        now = time.monotonic()
+        if done == 1 or done == total or now - last[0] >= every:
+            last[0] = now
+            try:
+                with open(path, "w") as f:
+                    f.write(f"{done}\n")
+            except OSError:
+                pass
+    return progress
+
+
+def own_threads(before=()) -> list[str]:
+    """Names of the converter's threads still alive (not counting ``before``)."""
+    return sorted(t.name for t in threading.enumerate()
+                  if t not in before and t.is_alive() and t.name.startswith(OWN_THREADS))
+
+
 def run_conversion(name: str, clip: str, out: str, frames: int, start: int,
-                   production: dict | None = None) -> dict:
+                   production: dict | None = None, progress=None) -> dict:
     """One conversion with the variant's arguments; its profile and memory."""
     from dji_osv_converter import profile, video
     kw = convert_kwargs(name, frames, start, production)
+    if progress is not None:
+        kw["progress"] = progress
     t0 = time.time()
     video.convert(clip, out, **kw)
     total = time.time() - t0
@@ -364,7 +448,88 @@ def run_conversion(name: str, clip: str, out: str, frames: int, start: int,
     if rep is None:
         raise BenchError("the conversion published no profile")
     return {"profile": rep["profile"], "memory": rep["memory"], "total_s": round(total, 2),
-            "table": profile.format_table(rep["profile"]), "out_bytes": os.path.getsize(out)}
+            "table": profile.format_table(rep["profile"]), "out_bytes": os.path.getsize(out),
+            "threads_left": own_threads()}
+
+
+class Injected(Exception):
+    """The exception ``new_fault`` raises inside a conversion."""
+
+
+def run_fault(name: str, clip: str, out: str, frames: int, start: int, at: int,
+              applied: list, production: dict | None = None, progress=None) -> dict:
+    """A conversion with an exception raised in it after frame ``at``.
+
+    ``convert()`` has to raise that exception, soon, and leave none of its
+    threads alive. Returns what happened and, under ``problems``, each way
+    it fell short.
+    """
+    from dji_osv_converter import video
+    want = at
+    at = max(1, min(at, frames // 2))               # a short run still gets its fault
+    kw = convert_kwargs(name, frames, start, production)
+    before = set(threading.enumerate())
+    seen: dict = {}
+    pause = FAULT_PAUSE_S
+
+    def bomb(done, total):
+        if progress is not None:
+            progress(done, total)
+        if done == at:
+            applied.append(("fault_frame", want))
+            seen["raised"] = time.monotonic()
+            raise Injected(f"injected by the benchmark after frame {at}")
+
+    got: dict = {"frame": at, "problems": []}
+    kw["progress"] = bomb
+    try:
+        video.convert(clip, out, **kw)
+        got["problems"].append(f"an exception was raised in the conversion after frame {at}, "
+                               "and convert() returned as if nothing had happened")
+    except Injected:
+        got["returned_s"] = round(time.monotonic() - seen["raised"], 3)
+        if got["returned_s"] > FAULT_RETURN_S:
+            got["problems"].append(f"convert() took {got['returned_s']:.1f} s to raise the "
+                                   f"injected exception (limit {FAULT_RETURN_S:g} s)")
+    except Exception as e:
+        got["problems"].append(f"convert() raised {type(e).__name__}: {e} instead of the "
+                               "injected exception")
+    got["threads_left"] = own_threads(before)
+    if got["threads_left"]:
+        got["problems"].append("the failed conversion left threads running: "
+                               + ", ".join(got["threads_left"]))
+    # What the failed run still holds on the card. The parent's NVML samples
+    # taken in these two windows say (encoder sessions, memory): the first
+    # as the failure left things, the second after a garbage collection, in
+    # case anything was only waiting for one.
+    import gc
+
+    def held(key):
+        try:
+            import torch
+            if torch.cuda.is_available():
+                got[key] = round(torch.cuda.memory_allocated() / 2 ** 20, 1)
+        except Exception:
+            pass
+    held("gpu_alloc_mib")
+    t0 = time.time()
+    time.sleep(pause)
+    t1 = time.time()
+    got["collected"] = gc.collect()
+    held("gpu_alloc_mib_after_gc")
+    time.sleep(pause)
+    got["windows"] = {"after": [t0, t1], "after_gc": [t1, time.time()]}
+    return got
+
+
+def fault_windows(fault: dict, samples: list[dict]) -> None:
+    """Add what NVML saw in the pauses after an injected failure (parent side)."""
+    for label, (a, b) in (fault.get("windows") or {}).items():
+        inside = [x for x in samples if a <= x.get("t", 0) <= b]
+        for key in ("encs", "mem"):
+            st = _stats(inside, key)
+            if st is not None:
+                fault[f"{key}_{label}"] = st["max"]
 
 
 def card_problems(p: dict, fmt: str) -> list[str]:
@@ -392,34 +557,80 @@ def override_problems(name: str, p: dict) -> list[str]:
     return bad
 
 
-def child_variant(name: str, clip: str, out: str, frames: int, start: int) -> dict:
+def child_variant(name: str, clip: str, out: str, frames: int, start: int,
+                  progress_file: str | None = None) -> dict:
     sw = VARIANTS[name][2]
     fmt = _decode_probe(clip, sw.get("decode"))     # before torch touches CUDA
     applied: list = []
     apply_switches(sw, applied)
     _need_cuda()
-    res = run_conversion(name, clip, out, frames, start)
+    progress = progress_writer(progress_file)
+    fault = None
+    if sw.get("fault_frame"):
+        fault = run_fault(name, clip, out, frames, start, int(sw["fault_frame"]), applied,
+                          progress=progress)
+        if fault["problems"]:
+            # no second conversion on top of a first that did not clean up
+            raise BenchError("; ".join(fault["problems"]))
+    res = run_conversion(name, clip, out, frames, start, progress=progress)
     bad = (card_problems(res["profile"], fmt) + override_problems(name, res["profile"])
            + switch_problems(sw, applied))
+    if res["threads_left"]:
+        bad.append("the conversion left threads running: " + ", ".join(res["threads_left"]))
     if bad:
         raise BenchError("; ".join(bad))
     res["switches"] = sorted(set(applied))
+    if fault is not None:
+        res["fault"] = fault
     return res
 
 
-def child_main(args) -> int:
+def child_setup() -> None:
+    """Make this process able to say where it is stuck, or where it crashed."""
+    import faulthandler
+    try:
+        faulthandler.enable(all_threads=True)        # SIGSEGV, SIGABRT, ...: stacks to the log
+        if STUCK_SIGNAL is not None:
+            # the parent sends this before it kills a child that ran out of time
+            faulthandler.register(STUCK_SIGNAL, all_threads=True)
+    except Exception as e:                           # a stderr that is not a real file
+        print(f"v100_bench: this process cannot dump its stacks ({type(e).__name__}: {e})",
+              file=sys.stderr, flush=True)
+
+
+def write_result(path: str, res: dict) -> None:
+    """The child's result, whole or not at all (the parent may read at any time)."""
+    part = f"{path}.part"
+    with open(part, "w") as f:
+        f.write(json.dumps(res))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(part, path)
+
+
+def child_main(args, leave=os._exit) -> int:
+    child_setup()
     try:
         if args.child == "preflight":
             res = child_preflight(args.clip, args.variants or list(VARIANTS))
         else:
-            res = child_variant(args.child, args.clip, args.out, args.frames, args.start)
+            res = child_variant(args.child, args.clip, args.out, args.frames, args.start,
+                                args.progress)
     except BenchError as e:
         res = {"error": str(e)}
-    except Exception as e:                           # a crash is a result too
+    except BaseException as e:                       # a crash is a result too
         import traceback
         res = {"error": f"{type(e).__name__}: {e}", "traceback": traceback.format_exc()}
-    Path(args.json).write_text(json.dumps(res))
-    return 2 if (res.get("error") or res.get("errors")) else 0
+        traceback.print_exc()                        # and into the log, for the tail
+    write_result(args.json, res)
+    code = 2 if (res.get("error") or res.get("errors")) else 0
+    # The result is on disk and the measurement is over. Leave without the
+    # interpreter's shutdown: with CUDA, NVDEC and NVENC open in this process
+    # that is where a child can hang with nothing left to report (V100 run 2).
+    sys.stdout.flush()
+    sys.stderr.flush()
+    leave(code)
+    return code
 
 
 # --------------------------------------------------------------- parent side
@@ -457,6 +668,8 @@ class Nvml:
             raise BenchError(f"NVML did not initialise: {type(e).__name__}: {e}") from e
         #: metric -> why it could not be read (the first failure)
         self.unreadable: dict[str, str] = {}
+        #: the same for a metric the run can do without
+        self.unavailable: dict[str, str] = {}
 
     def sample(self) -> dict:
         """One reading; a metric NVML will not give is left out and noted."""
@@ -470,6 +683,13 @@ class Nvml:
                 out[key] = float(fn())
             except Exception as e:                   # NVMLError, or a changed return type
                 self.unreadable.setdefault(key, f"{type(e).__name__}: {e}")
+        # Optional: how many NVENC sessions are open on the card. Nothing
+        # depends on it but the report (sessions a failed conversion left).
+        if "encs" not in self.unavailable:
+            try:
+                out["encs"] = float(n.nvmlDeviceGetEncoderStats(self.h)[0])
+            except Exception as e:
+                self.unavailable["encs"] = f"{type(e).__name__}: {e}"
         return out
 
 
@@ -481,9 +701,84 @@ def _stats(samples: list[dict], key: str) -> dict | None:
     return {"mean": sum(v) / len(v), "p50": v[len(v) // 2], "max": v[-1], "n": len(v)}
 
 
+def proc_threads(pid: int, root: str = "/proc") -> list[str]:
+    """Linux: every native thread of a process, its state and where it sleeps.
+
+    Python's own stack dump cannot see a thread inside a driver call; the
+    kernel can (``wchan`` is the kernel function a sleeping thread waits
+    in). Best effort: an empty list where ``/proc`` does not have it.
+    """
+    out = []
+    try:
+        tids = sorted(os.listdir(f"{root}/{pid}/task"), key=int)
+    except (OSError, ValueError):
+        return out
+    for tid in tids:
+        base = f"{root}/{pid}/task/{tid}"
+        try:
+            stat = Path(base, "stat").read_text()
+        except OSError:
+            continue
+        name = stat[stat.find("(") + 1:stat.rfind(")")]
+        state = stat[stat.rfind(")") + 1:].split()[:1]
+        try:
+            wchan = Path(base, "wchan").read_text().strip()
+        except OSError:
+            wchan = ""
+        out.append(f"  thread {tid} {name!r}: state {state[0] if state else '?'}"
+                   + (f", in {wchan}" if wchan and wchan != "0" else ""))
+    return out
+
+
+def stop_stuck(proc, log: str, why: str) -> str:
+    """Get a stuck child's stacks into its log, then kill it; returns how it went."""
+    lines = [f"v100_bench: {why}; pid {proc.pid}"]
+    native = proc_threads(proc.pid)
+    if native:
+        lines += ["v100_bench: its native threads (kernel view):", *native]
+    how = "killed"
+    if STUCK_SIGNAL is not None:
+        lines.append("v100_bench: its Python threads (faulthandler), if it can still say:")
+    try:
+        with open(log, "a") as f:
+            f.write("\n".join(lines) + "\n")
+    except OSError:
+        pass
+    if STUCK_SIGNAL is not None and proc.poll() is None:
+        proc.send_signal(STUCK_SIGNAL)
+        try:
+            proc.wait(timeout=DUMP_WAIT_S)
+            # the default action of the signal: nothing was listening for it
+            how = ("it ended on the stack-dump signal without a dump (its interpreter "
+                   "was already shutting down, or never set the handler up)")
+        except subprocess.TimeoutExpired:
+            how = "its threads' stacks are in its log; killed"
+    if proc.poll() is None:
+        proc.kill()
+    proc.wait()
+    return how
+
+
+def _read_progress(path: str) -> int | None:
+    try:
+        return int(Path(path).read_text().strip() or 0)
+    except (OSError, ValueError):
+        return None
+
+
 def run_child(argv: list[str], env: dict, nvml: Nvml | None, timeout: float,
-              script: str | Path | None = None) -> tuple[dict, list[dict], str]:
+              script: str | Path | None = None, stall: float | None = None,
+              first: float | None = None,
+              log: str | Path | None = None) -> tuple[dict, list[dict], str]:
     """Run one child; sample NVML while it lives. Returns (result, samples, log tail).
+
+    A child still running after ``timeout`` seconds, or (with ``stall``) one
+    whose frame count has not moved for that long once frames were coming,
+    or (with ``first``) one with no frame at all after that long, has its
+    threads' stacks written to its log and is killed. Whatever it had
+    reported by then is kept, with the time-out added to it. The log is
+    written to ``log`` as the child runs, when that is given, and so
+    outlives this process.
 
     The child stays in this process's group, so whatever stops the benchmark
     by its group stops the child (and frees the card) too.
@@ -491,7 +786,9 @@ def run_child(argv: list[str], env: dict, nvml: Nvml | None, timeout: float,
     script = str(Path(__file__).resolve() if script is None else script)
     with tempfile.TemporaryDirectory(prefix="v100_bench_") as td:
         js = os.path.join(td, "result.json")
-        log = os.path.join(td, "child.log")
+        log = os.path.join(td, "child.log") if log is None else str(log)
+        open(log, "w").close()                       # this run's log only
+        progress = os.path.join(td, "progress")
         samples: list[dict] = []
         done = threading.Event()
 
@@ -502,37 +799,99 @@ def run_child(argv: list[str], env: dict, nvml: Nvml | None, timeout: float,
                 samples.append(s)
 
         th = threading.Thread(target=sampler, daemon=True) if nvml else None
-        timed_out = False
-        with open(log, "w") as lf:
-            proc = subprocess.Popen([sys.executable, script, *argv, "--json", js],
+        stuck = None
+        with open(log, "a") as lf:                   # append: this process adds to it too
+            proc = subprocess.Popen([sys.executable, script, *argv, "--json", js,
+                                     "--progress", progress],
                                     env=env, stdout=lf, stderr=subprocess.STDOUT)
             if th:
                 th.start()
+            t0 = time.monotonic()
+            frame, t_frame = None, t0
             try:
-                rc = proc.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                proc.kill()
-                rc = proc.wait()
+                while True:
+                    try:
+                        rc = proc.wait(timeout=min(SAMPLE_S, 0.5))
+                        break
+                    except subprocess.TimeoutExpired:
+                        pass
+                    now = time.monotonic()
+                    why = None
+                    if now - t0 > timeout:
+                        why = f"still running after {timeout:g} s (--timeout)"
+                    elif stall:
+                        at = _read_progress(progress)
+                        if at != frame:
+                            frame, t_frame = at, now
+                        elif at is not None and now - t_frame > stall:
+                            why = (f"no progress in the {stall:g} s since frame {at} was "
+                                   "reported (--stall)")
+                        elif at is None and first and now - t0 > first:
+                            why = f"no frame finished in its first {first:g} s"
+                    if why:
+                        stuck = f"{why}: {stop_stuck(proc, log, why)}"
+                        rc = proc.returncode
+                        break
+            except BaseException:
+                # the benchmark itself is being stopped: leave the child's
+                # stacks in the log all the same, and no child behind
+                if proc.poll() is None:
+                    stuck = "the benchmark was stopped while it ran: " + stop_stuck(
+                        proc, log, "the benchmark was stopped")
+                    with open(log, errors="replace") as f:
+                        print("".join(f.readlines()[-TAIL_LINES_FAILED:]), file=sys.stderr,
+                              flush=True)
+                raise
             finally:
                 done.set()
                 if th:
                     th.join()
-        with open(log, errors="replace") as lf:
-            tail = "".join(lf.readlines()[-25:])
         res = None
         if os.path.exists(js):
             try:
                 res = json.loads(Path(js).read_text())
             except ValueError:
                 res = None
-        if timed_out:
-            res = {"error": f"still running after {timeout:.0f} s (--timeout): killed"}
+        if stuck:
+            if not isinstance(res, dict):
+                res = {"error": stuck}
+            elif res.get("error") or res.get("errors"):
+                said = res.get("error") or "; ".join(res["errors"])
+                res["error"] = f"{said}; and then the process did not exit ({stuck})"
+            else:
+                fps = (res.get("profile") or {}).get("fps")
+                res["error"] = ("its result was written" + (f" ({fps} fps)" if fps else "")
+                                + f" but the process did not exit ({stuck})")
+            res["stuck"] = stuck
         elif not isinstance(res, dict):
             res = {"error": f"the process exited with code {rc} before writing a result"}
         elif rc != 0 and not (res.get("error") or res.get("errors")):
             res["error"] = f"the process exited with code {rc}"
+        failed = bool(res.get("error") or res.get("errors"))
+        with open(log, errors="replace") as lf:
+            tail = "".join(lf.readlines()[-(TAIL_LINES_FAILED if failed else TAIL_LINES):])
         return res, samples, tail
+
+
+def result_line(name: str, res: dict, samples: list[dict]) -> str:
+    """One variant's figures as a single line of JSON, for the job's log."""
+    d: dict = {"variant": name, "ok": "error" not in res}
+    for key in ("error", "stuck", "profile", "memory", "total_s", "out_bytes", "switches",
+                "fault"):
+        if key in res:
+            d[key] = res[key]
+    nv = {}
+    for key in ("mem", "sm", "enc", "dec", "membus", "encs"):
+        st = _stats(samples, key)
+        if st is not None:
+            nv[key] = {"mean": round(st["mean"], 1), "max": round(st["max"], 1), "n": st["n"]}
+    d["nvml"] = nv
+    return RESULT_PREFIX + json.dumps(d, separators=(",", ":"))
+
+
+def variant_timeout(frames: int) -> float:
+    """The default limit for one variant of ``frames`` frames."""
+    return max(VARIANT_TIMEOUT_S, VARIANT_SETUP_S + frames * VARIANT_S_PER_FRAME)
 
 
 def preflight_argv(clip: str, names: list[str]) -> list[str]:
@@ -567,7 +926,9 @@ def write_report(path: Path, head: dict, pre: dict, rows: list[dict], failures: 
          f"{pre.get('affinity')} usable |",
          f"| decode arrangement | `{pre.get('decode')}` "
          "(`cuda` = NVDEC frames stay on the card; `p010le` = hevc_cuvid to system memory) |",
-         f"| card memory in use before the first variant | {_f(head['idle_mib'], 0)} MiB |", "",
+         f"| card memory in use before the first variant | {_f(head['idle_mib'], 0)} MiB |",
+         f"| this report | {head.get('status', 'complete')} |",
+         f"| each variant's whole log | `{head.get('logs')}` |", "",
          "Settings: Josh's production settings (`rocksteady_horizon`, 7680x3840, 10-bit, "
          "`single_pass`, bilinear, `seam_flow=\"auto\"`, `hevc_nvenc`, no software fallback) "
          "except where a variant says otherwise.", ""]
@@ -598,13 +959,44 @@ def write_report(path: Path, head: dict, pre: dict, rows: list[dict], failures: 
     for r in rows:
         L += [f"## `{r['name']}`: {VARIANTS[r['name']][0]}", ""]
         if "error" in r["res"]:
-            L += [f"**Failed: {r['res']['error']}**", "", "Last lines of its log:", "",
-                  "```", r["tail"].rstrip(), "```", ""]
+            L += [f"**Failed: {r['res']['error']}**", ""]
+            if "profile" in r["res"]:
+                fp = r["res"]["profile"]
+                L += [f"Its conversion did finish: {fp['fps']:.2f} fps, "
+                      f"{fp['ms_per_frame']:.1f} ms/frame over {fp['frames']} frames "
+                      f"(profile mode `{fp['mode']}`).", "", r["res"].get("table", ""), ""]
+            L += ["Last lines of its log:", "", "```", r["tail"].rstrip(), "```", ""]
             continue
         p = r["res"]["profile"]
         L += [f"{p['frames']} frames ({p['warmup_frames']} warm-up left out), profile mode "
               f"`{p['mode']}`, {r['res']['total_s']} s in all, output "
               f"{r['res']['out_bytes'] / 2 ** 20:.0f} MiB, {len(r['samples'])} NVML samples.", ""]
+        encs = _stats(r["samples"], "encs")
+        if encs is not None:
+            L += [f"NVENC sessions open on the card: at most {encs['max']:.0f} at once "
+                  f"({encs['n']} samples).", ""]
+        ft = r["res"].get("fault")
+        if ft:
+            L += [f"Before this conversion, the same one was run with an exception raised in "
+                  f"it after frame {ft['frame']}: `convert()` raised it "
+                  f"{_f(ft.get('returned_s'), 3)} s later, with "
+                  f"{len(ft.get('threads_left') or [])} of its threads still alive. The "
+                  "figures above and below are of the conversion that followed in the same "
+                  "process, so its set-up is the warm one.", "",
+                  "What the failed conversion still held, as NVML and torch saw it in the "
+                  f"{FAULT_PAUSE_S:g} s after it and in the {FAULT_PAUSE_S:g} s after a garbage "
+                  f"collection (which found {ft.get('collected', 'n/a')} objects):", "",
+                  "| | after the failure | after a collection |", "|---|---|---|",
+                  f"| NVENC sessions open (NVML, most seen) | {_f(ft.get('encs_after'), 0)} | "
+                  f"{_f(ft.get('encs_after_gc'), 0)} |",
+                  f"| card memory in use (NVML, MiB) | {_f(ft.get('mem_after'), 0)} | "
+                  f"{_f(ft.get('mem_after_gc'), 0)} |",
+                  f"| allocated by torch (MiB; the cached stitcher's tables stay) | "
+                  f"{_f(ft.get('gpu_alloc_mib'), 0)} | "
+                  f"{_f(ft.get('gpu_alloc_mib_after_gc'), 0)} |", ""]
+        if p.get("faults"):
+            L += ["**The profile recorded faults** (the conversion carried on): "
+                  + "; ".join(f"`{f}`" for f in p["faults"]) + ".", ""]
         if r["res"].get("switches"):
             L += ["Harness switches the conversion ran with: "
                   + ", ".join(f"`{k}={v}`" for k, v in r["res"]["switches"]) + ".", ""]
@@ -614,7 +1006,9 @@ def write_report(path: Path, head: dict, pre: dict, rows: list[dict], failures: 
               "between this stage's last kernel and the previous stage's.", "",
               r["res"]["table"], "",
               "Configuration: `" + json.dumps(p["config"], sort_keys=True) + "`", ""]
-    path.write_text("\n".join(L))
+    part = path.with_name(path.name + ".part")       # whole or not at all: a run that is
+    part.write_text("\n".join(L))                    # stopped mid-write keeps the last one
+    os.replace(part, path)
 
 
 def _code_label() -> str:
@@ -664,14 +1058,21 @@ def main() -> int:
     ap.add_argument("--out-dir", default=None,
                     help="where the converted files go (default: a new temporary folder)")
     ap.add_argument("--keep", action="store_true", help="keep the converted files")
-    ap.add_argument("--timeout", type=float, default=VARIANT_TIMEOUT_S,
+    ap.add_argument("--timeout", type=float, default=None,
                     help="seconds one variant may run before it is killed and reported "
-                         f"(default {VARIANT_TIMEOUT_S:.0f})")
+                         f"(default {VARIANT_TIMEOUT_S:.0f}, or {VARIANT_SETUP_S:.0f} plus "
+                         f"{VARIANT_S_PER_FRAME:g} a frame if that is more)")
+    ap.add_argument("--stall", type=float, default=STALL_S,
+                    help="seconds a variant may go without finishing a frame, once frames "
+                         f"are coming, before it is killed and reported (default {STALL_S:.0f}; "
+                         f"0 turns this and the {FIRST_FRAME_S:.0f} s limit on the first frame "
+                         "off)")
     ap.add_argument("--code-id", action="store_true",
                     help="print the digest of this copy's source and exit")
     ap.add_argument("--child", help=argparse.SUPPRESS)
     ap.add_argument("--out", help=argparse.SUPPRESS)
     ap.add_argument("--json", help=argparse.SUPPRESS)
+    ap.add_argument("--progress", help=argparse.SUPPRESS)
     args = ap.parse_args()
     if args.code_id:
         print(code_id())
@@ -686,8 +1087,29 @@ def main() -> int:
     unknown = [n for n in names if n not in VARIANTS]
     if unknown:
         ap.error(f"unknown variants: {unknown}")
-    if args.frames < 1 or args.start < 0 or args.timeout <= 0:
-        ap.error("--frames must be at least 1, --start at least 0 and --timeout positive")
+    if args.timeout is None:
+        args.timeout = variant_timeout(args.frames)
+    if args.frames < 1 or args.start < 0 or args.timeout <= 0 or args.stall < 0:
+        ap.error("--frames must be at least 1, --start at least 0, --timeout positive and "
+                 "--stall not negative")
+
+    def stopped(signum, _frame):
+        raise KeyboardInterrupt(f"signal {signum}")
+    try:
+        # A job being stopped is asked first (SIGTERM): take that as the cue
+        # to get the running child's stacks out and write the report.
+        old = signal.signal(signal.SIGTERM, stopped)
+    except (ValueError, OSError):                    # not the main thread
+        old = None
+    try:
+        return run(args, names)
+    finally:
+        if old is not None:
+            signal.signal(signal.SIGTERM, old)
+
+
+def run(args, names: list[str]) -> int:
+    """The parent: preflight, each variant in its own process, the report."""
     clip = str(Path(args.clip).resolve())
     report = Path(args.report).resolve()
 
@@ -715,6 +1137,17 @@ def main() -> int:
             except OSError:
                 pass
     problems += folder_problems(report, out_dir, args.frames, len(names) if args.keep else 1)
+    # Every child's log is written beside the report as the child runs, so
+    # it is there whatever happens to this process.
+    log_dir = report.with_name(report.stem + "_logs")
+    try:
+        log_dir.mkdir(exist_ok=True)
+    except OSError as e:
+        problems.append(f"cannot make the log folder {log_dir}: {e}")
+        log_dir = None
+
+    def log_of(name: str):
+        return None if log_dir is None else log_dir / f"{name}.log"
     idle = None
     if nvml is not None:
         print(f"v100_bench: {nvml.name} ({nvml.uuid}), driver {nvml.driver}", flush=True)
@@ -722,7 +1155,8 @@ def main() -> int:
         for key, why in sorted(nvml.unreadable.items()):
             print(f"v100_bench: warning: NVML cannot read '{key}' here ({why})",
                   file=sys.stderr, flush=True)
-    pre, _s, tail = run_child(preflight_argv(clip, names), env, None, PREFLIGHT_TIMEOUT_S)
+    pre, _s, tail = run_child(preflight_argv(clip, names), env, None, PREFLIGHT_TIMEOUT_S,
+                              log=log_of("preflight"))
     if "error" in pre:                               # the preflight itself died
         problems.append(f"the preflight process failed: {pre['error']}")
     problems += pre.get("errors", [])
@@ -737,14 +1171,43 @@ def main() -> int:
 
     head = {"gpu": nvml.name, "uuid": nvml.uuid, "driver": nvml.driver, "clip": clip,
             "frames": args.frames, "start": args.start, "code": _code_label(),
-            "when": time.strftime("%Y-%m-%d %H:%M %Z"), "idle_mib": idle}
+            "when": time.strftime("%Y-%m-%d %H:%M %Z"), "idle_mib": idle,
+            "logs": str(log_dir)}
 
     rows, failures = [], []
-    for name in names:
+
+    def report_now(state: str) -> None:
+        head["status"] = state
+        write_report(report, head, pre, rows, failures)
+
+    # a run that is stopped during the first variant still leaves a report
+    report_now(f"in progress: none of the {len(names)} variants has finished "
+               f"({', '.join(names)})")
+    print(f"v100_bench: {len(names)} variants, each limited to {args.timeout:g} s"
+          + (f", to {FIRST_FRAME_S:g} s for its first frame and to {args.stall:g} s without "
+             "progress after it" if args.stall else "")
+          + f"; report (rewritten after each): {report}; logs: {log_dir}", flush=True)
+    for i, name in enumerate(names):
         out = out_dir / f"v100_bench_{name}.mp4"
         print(f"v100_bench: {name}: {VARIANTS[name][0]} ...", flush=True)
-        res, samples, tail = run_child(variant_argv(name, clip, out, args.frames, args.start),
-                                       env, nvml, args.timeout)
+        try:
+            res, samples, tail = run_child(
+                variant_argv(name, clip, out, args.frames, args.start), env, nvml,
+                args.timeout, stall=args.stall or None,
+                first=FIRST_FRAME_S if args.stall else None, log=log_of(name))
+        except KeyboardInterrupt as e:
+            failures.append(f"{name}: the benchmark was stopped while it ran ({e}); its log, "
+                            f"with its threads' stacks: {log_of(name)}")
+            report_now(f"stopped ({e}) during `{name}`, variant {i + 1} of {len(names)}; "
+                       f"not finished: {', '.join(names[i:])}")
+            if not args.keep and out.exists():
+                out.unlink()                         # the one file this variant wrote
+            drop_own_folder()
+            print(f"v100_bench: STOPPED during {name}; report written to {report}",
+                  file=sys.stderr, flush=True)
+            raise SystemExit(1)
+        if res.get("fault"):
+            fault_windows(res["fault"], samples)
         if "error" not in res:
             # the engines must have been seen working, not just selected
             bad = [] if samples else ["NVML gave no sample while the variant ran"]
@@ -758,18 +1221,28 @@ def main() -> int:
         if "error" in res:
             failures.append(f"{name}: {res['error']}")
             print(f"v100_bench: {name} FAILED: {res['error']}", file=sys.stderr, flush=True)
+            if tail.strip():
+                print(f"v100_bench: {name}: the end of its log:\n{tail.rstrip()}\n"
+                      f"v100_bench: {name}: end of log", file=sys.stderr, flush=True)
         else:
             p = res["profile"]
             print(f"v100_bench: {name}: {p['fps']:.2f} fps, {p['ms_per_frame']:.1f} ms/frame",
                   flush=True)
+        print(result_line(name, res, samples), flush=True)
         rows.append({"name": name, "res": res, "samples": samples, "tail": tail})
         if not args.keep and out.exists():
             out.unlink()                             # the one file this variant wrote
-        write_report(report, head, pre, rows, failures)   # partial runs keep a report
+        left = names[i + 1:]
+        report_now(f"in progress: {i + 1} of {len(names)} variants done"
+                   + (f"; still to run: {', '.join(left)}" if left else ""))
     for key, why in sorted(nvml.unreadable.items()):
         failures.append(f"NVML could not read '{key}' on this driver/container ({why}): "
                         "that column is empty, and the engine check for it was not made")
-    write_report(report, head, pre, rows, failures)
+    for key, why in sorted(nvml.unavailable.items()):
+        print(f"v100_bench: note: NVML does not give '{key}' here ({why}); the report "
+              "goes without it", flush=True)
+    report_now(f"complete: {len(names)} variants, {len([r for r in rows if 'error' in r['res']])} "
+               "failed")
     drop_own_folder()
     if args.keep:
         print(f"v100_bench: converted files kept in {out_dir}", flush=True)

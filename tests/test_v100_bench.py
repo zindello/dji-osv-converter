@@ -17,6 +17,8 @@ import inspect
 import io
 import json
 import os
+import signal
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -75,6 +77,7 @@ def _fake_pynvml(count=1, dec=40.0, enc=30.0):
     m.nvmlDeviceGetUtilizationRates = lambda h: types.SimpleNamespace(gpu=80, memory=35)
     m.nvmlDeviceGetEncoderUtilization = lambda h: [enc, 500]
     m.nvmlDeviceGetDecoderUtilization = lambda h: [dec, 500]
+    m.nvmlDeviceGetEncoderStats = lambda h: [3, 30, 1000]
     return m
 
 
@@ -461,10 +464,30 @@ class TestNvml(unittest.TestCase):
             n = vb.Nvml(None)
             s = n.sample()
             n.sample()
-        self.assertEqual(s, {"sm": 80.0, "membus": 35.0, "enc": 30.0})
+        self.assertEqual(s, {"sm": 80.0, "membus": 35.0, "enc": 30.0, "encs": 3.0})
         self.assertEqual(sorted(n.unreadable), ["dec", "mem"])
         self.assertEqual(n.unreadable["dec"], "NVMLError: Not Supported")
         self.assertIn("AttributeError", n.unreadable["mem"])
+        self.assertEqual(n.unavailable, {})
+
+    def test_the_session_count_is_optional(self):
+        # an NVML that will not give it costs the run nothing but that line
+        fake, asked = _fake_pynvml(), []
+
+        def not_supported(h):
+            asked.append(h)
+            raise fake.NVMLError("Not Supported")
+        fake.nvmlDeviceGetEncoderStats = not_supported
+        older = _fake_pynvml()
+        del older.nvmlDeviceGetEncoderStats
+        for mod, why in ((fake, "NVMLError: Not Supported"), (older, "AttributeError")):
+            with mock.patch.dict(sys.modules, {"pynvml": mod}):
+                n = vb.Nvml(None)
+                got = [n.sample() for _ in range(3)]
+            self.assertEqual(sorted(got[2]), ["dec", "enc", "mem", "membus", "sm"])
+            self.assertEqual(n.unreadable, {})
+            self.assertIn(why, n.unavailable["encs"])
+        self.assertEqual(len(asked), 1)                   # and it is not asked again
 
 
 @unittest.skipUnless(HAVE_PYNVML, "nvidia-ml-py is not installed")
@@ -486,7 +509,7 @@ class TestRealPynvml(unittest.TestCase):
         self.assertEqual(required(pynvml.nvmlDeviceGetHandleByIndex), ["index"])
         for name in ("nvmlDeviceGetName", "nvmlDeviceGetUUID", "nvmlDeviceGetMemoryInfo",
                      "nvmlDeviceGetUtilizationRates", "nvmlDeviceGetEncoderUtilization",
-                     "nvmlDeviceGetDecoderUtilization"):
+                     "nvmlDeviceGetDecoderUtilization", "nvmlDeviceGetEncoderStats"):
             self.assertEqual(required(getattr(pynvml, name)), ["handle"], name)
         self.assertIn("used", [f[0] for f in pynvml.c_nvmlMemory_t._fields_])
         fields = [f[0] for f in pynvml.c_nvmlUtilization_t._fields_]
@@ -512,27 +535,190 @@ class TestRealPynvml(unittest.TestCase):
 class TestRunChild(unittest.TestCase):
     """Real child processes that are not the benchmark."""
 
-    def _script(self, td, body):
+    def _script(self, td, body, setup=False):
         p = Path(td) / "child.py"
-        p.write_text(textwrap.dedent(body))
+        p.write_text((textwrap.dedent(self.SETUP) if setup else "") + textwrap.dedent(body))
         return p
 
-    def test_a_hung_child_is_killed_and_reported(self):
+    # what a child of the harness does first (``child_setup``), for the
+    # stand-in children here
+    SETUP = f"""
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("v100_bench", {str(TOOL)!r})
+        vb = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(vb)
+        vb.child_setup()
+    """
+
+    def test_a_hung_child_leaves_its_stacks_and_is_killed(self):
         ticks = []
         nvml = types.SimpleNamespace(sample=lambda: ticks.append(1) or {"mem": 1.0})
         with tempfile.TemporaryDirectory() as td, mock.patch.object(vb, "SAMPLE_S", 0.05):
+            script = self._script(td, """
+                import threading, time
+                def stuck_in_the_encoder():
+                    threading.Event().wait()
+                threading.Thread(target=stuck_in_the_encoder, name="osv-enc-1",
+                                 daemon=True).start()
+                def stuck_in_the_main_loop():
+                    print("started", flush=True)
+                    time.sleep(120)
+                stuck_in_the_main_loop()
+            """, setup=True)
+            log = Path(td) / "logs" / "it.log"
+            log.parent.mkdir()
+            t0 = time.time()
+            res, samples, tail = vb.run_child([], dict(os.environ), nvml, 1.5, script=script,
+                                              log=log)
+            kept = log.read_text()
+        self.assertLess(time.time() - t0, 30)
+        self.assertEqual(res["error"], "still running after 1.5 s (--timeout): its threads' "
+                                       "stacks are in its log; killed")
+        self.assertEqual(res["stuck"], res["error"])
+        self.assertGreater(len(samples), 3)
+        self.assertEqual(len(samples), len(ticks))
+        # every thread's stack, by function, in the tail and in the log that is kept
+        for text in (tail, kept):
+            self.assertIn("started", text)
+            self.assertIn("still running after 1.5 s (--timeout); pid", text)
+            self.assertIn("stuck_in_the_main_loop", text)
+            self.assertIn("stuck_in_the_encoder", text)
+            self.assertIn("most recent call first", text)
+
+    def test_a_hung_child_that_cannot_say_where_is_still_killed(self):
+        # no handler for the stack-dump signal: an interpreter that is already
+        # shutting down, or a child that never got as far as setting it up
+        with tempfile.TemporaryDirectory() as td:
             script = self._script(td, """
                 import time
                 print("started", flush=True)
                 time.sleep(120)
             """)
-            t0 = time.time()
-            res, samples, tail = vb.run_child([], dict(os.environ), nvml, 1.5, script=script)
-        self.assertLess(time.time() - t0, 30)
-        self.assertEqual(res, {"error": "still running after 2 s (--timeout): killed"})
-        self.assertGreater(len(samples), 3)
-        self.assertEqual(len(samples), len(ticks))
+            res, _s, tail = vb.run_child([], dict(os.environ), None, 1.0, script=script)
+        self.assertRegex(res["error"], r"^still running after 1 s \(--timeout\): it ended on "
+                                       r"the stack-dump signal without a dump")
         self.assertIn("started", tail)
+
+    def test_what_a_child_reported_before_it_hung_is_kept(self):
+        # run 2 on the V100: the child's own error was replaced by "killed"
+        with tempfile.TemporaryDirectory() as td:
+            script = self._script(td, """
+                import sys, time
+                vb.write_result(sys.argv[sys.argv.index("--json") + 1],
+                                {"error": "RuntimeError: CUDA error: device not ready",
+                                 "traceback": "Traceback ..."})
+                time.sleep(120)
+            """, setup=True)
+            res, _s, tail = vb.run_child([], dict(os.environ), None, 1.0, script=script)
+            self.assertRegex(res["error"],
+                             r"^RuntimeError: CUDA error: device not ready; and then the "
+                             r"process did not exit \(still running after 1 s \(--timeout\): "
+                             r"its threads' stacks are in its log; killed\)$")
+            self.assertEqual(res["traceback"], "Traceback ...")
+            self.assertIn("most recent call first", tail)
+            # and a result: the figures are kept, and the variant still fails
+            script = self._script(td, """
+                import sys, time
+                vb.write_result(sys.argv[sys.argv.index("--json") + 1],
+                                {"profile": {"fps": 13.57}, "total_s": 84.0})
+                time.sleep(120)
+            """, setup=True)
+            res, _s, _t = vb.run_child([], dict(os.environ), None, 1.0, script=script)
+        self.assertRegex(res["error"], r"^its result was written \(13.57 fps\) but the "
+                                       r"process did not exit \(still running after 1 s")
+        self.assertEqual(res["profile"], {"fps": 13.57})
+
+    def test_a_child_that_stops_producing_frames_is_not_waited_for(self):
+        with tempfile.TemporaryDirectory() as td:
+            script = self._script(td, """
+                import sys, time
+                progress = vb.progress_writer(sys.argv[sys.argv.index("--progress") + 1],
+                                              every=0.0)
+                for done in (1, 2, 3):
+                    time.sleep(0.2)
+                    progress(done, 450)
+                time.sleep(120)
+            """, setup=True)
+            t0 = time.time()
+            res, _s, tail = vb.run_child([], dict(os.environ), None, 600, script=script,
+                                         stall=1.0, first=60.0)
+            self.assertLess(time.time() - t0, 30)
+            self.assertRegex(res["error"], r"^no progress in the 1 s since frame 3 was reported "
+                                           r"\(--stall\): its threads' stacks are in its log")
+            self.assertIn("most recent call first", tail)
+            # and one that never produces its first
+            script = self._script(td, """
+                import time
+                time.sleep(120)
+            """, setup=True)
+            t0 = time.time()
+            res, _s, _t = vb.run_child([], dict(os.environ), None, 600, script=script,
+                                       stall=60.0, first=1.0)
+            self.assertLess(time.time() - t0, 30)
+            self.assertRegex(res["error"], r"^no frame finished in its first 1 s: ")
+            # a child that keeps going is left alone
+            script = self._script(td, """
+                import sys, time
+                progress = vb.progress_writer(sys.argv[sys.argv.index("--progress") + 1],
+                                              every=0.0)
+                for done in range(1, 9):
+                    time.sleep(0.4)
+                    progress(done, 8)
+                vb.write_result(sys.argv[sys.argv.index("--json") + 1], {"profile": {}})
+            """, setup=True)
+            res, _s, _t = vb.run_child([], dict(os.environ), None, 600, script=script,
+                                       stall=1.5, first=5.0)
+        self.assertEqual(res, {"profile": {}})
+
+    def test_a_stopped_benchmark_takes_its_child_with_it(self):
+        with tempfile.TemporaryDirectory() as td:
+            script = self._script(td, """
+                import os, sys, time
+                def stuck_here():
+                    open(sys.argv[sys.argv.index("--progress") + 1] + ".pid", "w").write(
+                        str(os.getpid()))
+                    time.sleep(120)
+                stuck_here()
+            """, setup=True)
+            log = Path(td) / "it.log"
+            seen = {}
+            real = vb._read_progress
+
+            def stop_once_it_runs(path):             # stands in for SIGTERM's handler
+                if os.path.exists(path + ".pid"):
+                    seen["pid"] = int(Path(path + ".pid").read_text() or 0)
+                    if seen["pid"]:
+                        raise KeyboardInterrupt("signal 15")
+                return real(path)
+            err = io.StringIO()
+            with mock.patch.object(vb, "_read_progress", stop_once_it_runs), \
+                    contextlib.redirect_stderr(err), self.assertRaises(KeyboardInterrupt):
+                vb.run_child([], dict(os.environ), None, 600, script=script, stall=60.0,
+                             log=log)
+            kept = log.read_text()
+        self.assertIn("the benchmark was stopped; pid", kept)
+        self.assertIn("stuck_here", kept)
+        self.assertIn("stuck_here", err.getvalue())
+        with self.assertRaises(ProcessLookupError):  # and the child is gone
+            os.kill(seen["pid"], 0)
+
+    def test_native_threads_from_proc(self):
+        with tempfile.TemporaryDirectory() as td:
+            for tid, stat, wchan in (
+                    ("41", "41 (python3) S 1 41 41 0 -1", "0"),
+                    ("57", "57 (osv-enc-1 (x)) S 1 41 41 0 -1", "nv_wait_for_event"),
+                    ("43", "43 (pt_main_thread) R 1 41 41 0 -1", None)):
+                d = Path(td, "41", "task", tid)
+                d.mkdir(parents=True)
+                (d / "stat").write_text(stat)
+                if wchan is not None:
+                    (d / "wchan").write_text(wchan)
+            self.assertEqual(vb.proc_threads(41, root=td), [
+                "  thread 41 'python3': state S",
+                "  thread 43 'pt_main_thread': state R",
+                "  thread 57 'osv-enc-1 (x)': state S, in nv_wait_for_event"])
+            self.assertEqual(vb.proc_threads(42, root=td), [])     # no such process
+        self.assertIsInstance(vb.proc_threads(os.getpid()), list)   # whatever this host has
 
     def test_a_child_that_dies_or_writes_rubbish(self):
         with tempfile.TemporaryDirectory() as td:
@@ -559,12 +745,177 @@ class TestRunChild(unittest.TestCase):
             self.assertEqual(res["error"], "the process exited with code 1")
 
 
+class TestChildSide(unittest.TestCase):
+    def _args(self, td, child="new"):
+        return types.SimpleNamespace(child=child, clip="clip.OSV", out=os.path.join(td, "o.mp4"),
+                                     frames=4, start=0, variants=None, progress=None,
+                                     json=os.path.join(td, "result.json"))
+
+    def test_the_result_is_on_disk_before_the_child_leaves(self):
+        with tempfile.TemporaryDirectory() as td:
+            args, seen = self._args(td), []
+
+            def leave(code):
+                seen.append((code, json.loads(Path(args.json).read_text())))
+            err = io.StringIO()
+            with mock.patch.object(vb, "child_variant", side_effect=ZeroDivisionError("boom")), \
+                    contextlib.redirect_stderr(err):              # no descriptor: no dumps,
+                self.assertEqual(vb.child_main(args, leave=leave), 2)   # and it carries on
+            self.assertIn("this process cannot dump its stacks", err.getvalue())
+            self.assertEqual(seen.pop()[0], 2)
+            err = io.StringIO()
+            with mock.patch.object(vb, "child_variant", side_effect=ZeroDivisionError("boom")), \
+                    mock.patch.object(vb, "child_setup"), contextlib.redirect_stderr(err):
+                self.assertEqual(vb.child_main(args, leave=leave), 2)
+            self.assertEqual(seen[0][0], 2)
+            self.assertEqual(seen[0][1]["error"], "ZeroDivisionError: boom")
+            self.assertIn("ZeroDivisionError: boom", seen[0][1]["traceback"])
+            self.assertIn("ZeroDivisionError: boom", err.getvalue())    # and in its log
+            with mock.patch.object(vb, "child_variant", return_value={"profile": {}}), \
+                    mock.patch.object(vb, "child_setup"):
+                self.assertEqual(vb.child_main(args, leave=leave), 0)
+            self.assertEqual(seen[1], (0, {"profile": {}}))
+            with mock.patch.object(vb, "child_variant", side_effect=vb.BenchError("no card")), \
+                    mock.patch.object(vb, "child_setup"):
+                self.assertEqual(vb.child_main(args, leave=leave), 2)
+            self.assertEqual(seen[2], (2, {"error": "no card"}))
+            self.assertEqual(os.listdir(td), ["result.json"])           # no part file left
+        self.assertIs(inspect.signature(vb.child_main).parameters["leave"].default, os._exit)
+
+    def test_progress_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "progress")
+            self.assertIsNone(vb.progress_writer(None))
+            self.assertIsNone(vb._read_progress(path))
+            progress = vb.progress_writer(path, every=3600.0)
+            progress(1, 450)
+            self.assertEqual(vb._read_progress(path), 1)
+            progress(2, 450)                              # too soon: not written
+            self.assertEqual(vb._read_progress(path), 1)
+            progress(450, 450)                            # the last frame always is
+            self.assertEqual(vb._read_progress(path), 450)
+            vb.progress_writer(os.path.join(td, "no", "such", "folder"))(1, 2)   # never raises
+
+    def test_own_threads(self):
+        go = __import__("threading").Event()
+        th = [__import__("threading").Thread(target=go.wait, name=n, daemon=True)
+              for n in ("osv-enc-1", "osv-build", "dis_0")]
+        before = vb.own_threads()
+        for x in th:
+            x.start()
+        try:
+            self.assertEqual(vb.own_threads(), sorted(before + ["osv-build", "osv-enc-1"]))
+            self.assertEqual(vb.own_threads(before=th[:1]), sorted(before + ["osv-build"]))
+        finally:
+            go.set()
+            for x in th:
+                x.join()
+        self.assertEqual(vb.own_threads(), before)
+
+
+class TestInjectedFault(unittest.TestCase):
+    """``run_fault`` against stand-in conversions that clean up, or do not."""
+
+    def _run(self, convert, frames=450):
+        applied = []
+        with mock.patch.object(video, "convert", convert), \
+                mock.patch.object(vb, "FAULT_PAUSE_S", 0.05):
+            got = vb.run_fault("new", "clip.OSV", "out.mp4", frames, 0, vb.FAULT_FRAME, applied)
+        return got, applied
+
+    @staticmethod
+    def _frames(kw, n=None):
+        for done in range(1, (n or kw["count"]) + 1):
+            kw["progress"](done, kw["count"])
+
+    def test_a_conversion_that_cleans_up(self):
+        seen = {}
+
+        def convert(clip, out, **kw):
+            seen.update(kw)
+            self._frames(kw)
+        got, applied = self._run(convert)
+        self.assertEqual(got["problems"], [])
+        self.assertEqual(got["frame"], vb.FAULT_FRAME)
+        self.assertGreater(vb.FAULT_FRAME, 30)            # past the profile's warm-up
+        self.assertLess(got["returned_s"], 1.0)
+        self.assertEqual(got["threads_left"], [])
+        self.assertEqual(applied, [("fault_frame", vb.FAULT_FRAME)])
+        self.assertEqual(vb.switch_problems({"fault_frame": vb.FAULT_FRAME}, applied), [])
+        (a0, a1), (b0, b1) = got["windows"]["after"], got["windows"]["after_gc"]
+        self.assertTrue(a0 < a1 == b0 < b1)
+        self.assertIsInstance(got["collected"], int)
+        # the conversion itself is the variant's: production's arguments, profiled
+        self.assertEqual(seen["codec"], "hevc_nvenc")
+        self.assertIs(seen["profile"], True)
+        # a run shorter than the fault frame still gets its fault
+        got, applied = self._run(convert, frames=4)
+        self.assertEqual((got["frame"], got["problems"]), (2, []))
+        self.assertEqual(applied, [("fault_frame", vb.FAULT_FRAME)])
+
+    def test_each_way_of_falling_short_is_named(self):
+        def swallows(clip, out, **kw):
+            try:
+                self._frames(kw)
+            except vb.Injected:
+                pass
+        got, _a = self._run(swallows)
+        self.assertIn("convert() returned as if nothing had happened", got["problems"][0])
+
+        def another(clip, out, **kw):
+            try:
+                self._frames(kw)
+            except vb.Injected:
+                raise RuntimeError("the encoder went away") from None
+        got, _a = self._run(another)
+        self.assertIn("convert() raised RuntimeError: the encoder went away instead",
+                      got["problems"][0])
+
+        threading = __import__("threading")
+        go = threading.Event()
+
+        def leaks(clip, out, **kw):
+            threading.Thread(target=go.wait, name="osv-enc-2", daemon=True).start()
+            self._frames(kw)
+        try:
+            got, _a = self._run(leaks)
+        finally:
+            go.set()
+        self.assertEqual(got["threads_left"], ["osv-enc-2"])
+        self.assertEqual(got["problems"],
+                         ["the failed conversion left threads running: osv-enc-2"])
+
+        def slow(clip, out, **kw):
+            try:
+                self._frames(kw)
+            finally:
+                time.sleep(0.2)
+        with mock.patch.object(vb, "FAULT_RETURN_S", 0.1):
+            got, _a = self._run(slow)
+        self.assertRegex(got["problems"][0], r"convert\(\) took 0\.\d s to raise the injected "
+                                             r"exception \(limit 0\.1 s\)")
+
+    def test_what_nvml_saw_after_the_failure(self):
+        fault = {"windows": {"after": [100.0, 102.0], "after_gc": [102.0, 104.0]}}
+        samples = [{"t": 99.5, "encs": 4.0, "mem": 9000.0},      # still converting
+                   {"t": 100.5, "encs": 1.0, "mem": 2100.0}, {"t": 101.5, "encs": 0.0,
+                                                               "mem": 2050.0},
+                   {"t": 102.5, "encs": 0.0, "mem": 2000.0}, {"t": 103.5, "mem": 2000.0},
+                   {"t": 104.5, "encs": 3.0, "mem": 8000.0}]     # the second conversion
+        vb.fault_windows(fault, samples)
+        self.assertEqual((fault["encs_after"], fault["encs_after_gc"]), (1.0, 0.0))
+        self.assertEqual((fault["mem_after"], fault["mem_after_gc"]), (2100.0, 2000.0))
+        bare = {"windows": {"after": [0.0, 1.0]}}
+        vb.fault_windows(bare, samples)                   # no sample in the window: no claim
+        self.assertEqual(sorted(bare), ["windows"])
+
+
 # The children of TestWholeRun: the real harness with the three things only the
 # card has (NVDEC, CUDA, the conversion) replaced. The conversion is a stand-in
 # that publishes a real profile and writes a file, and - like a conversion that
 # ignored them - never touches the harness switches.
 _SHIM = '''
-import functools, importlib.util, sys, time
+import functools, importlib.util, os, sys, threading, time
 from pathlib import Path
 spec = importlib.util.spec_from_file_location("v100_bench", {tool!r})
 vb = importlib.util.module_from_spec(spec)
@@ -575,13 +926,17 @@ from dji_osv_converter import profile, video
 def convert(clip, out, **kw):
     mode = kw["profile"] if isinstance(kw["profile"], str) else "events"
     p = profile.Profile(mode=mode, warmup=1)
-    for _ in range(4):
+    for i in range(4):
         p.frame_begin()
         with p.stage("decode.nvdec"):
             time.sleep(0.01)
         with p.stage("main.stitch"):
             time.sleep(0.02)
         p.frame_end()
+        if kw.get("progress"):
+            kw["progress"](i + 1, 4)
+        if i == 1 and HANG:
+            hang_like_run_2()
     p.note(device="cuda:0", codec=kw["codec"], decode="cuda",
            enc_sessions=kw.get("enc_sessions") or 3, levelling=kw["levelling"],
            single_pass=kw["single_pass"], seam_flow=kw["seam_flow"],
@@ -589,6 +944,25 @@ def convert(clip, out, **kw):
            seam_morph=kw.get("seam_morph", "legacy"))
     Path(out).write_bytes(b"x" * 4096)
     profile.publish(p.finish(), profile.memory_report(None))
+    if LEFT:
+        # not a daemon: an interpreter leaving the ordinary way would wait for it
+        threading.Thread(target=waiting_for_a_frame, name=LEFT).start()
+
+# SHIM_HANG=variant[,variant]: that child's conversion stops after frame 2,
+# with an encoder thread of its own waiting too
+HANG = "--child" in sys.argv and sys.argv[sys.argv.index("--child") + 1] in os.environ.get(
+    "SHIM_HANG", "").split(",")
+
+# SHIM_LEAVES=name: every conversion leaves a thread of that name running
+LEFT = os.environ.get("SHIM_LEAVES")
+
+def waiting_for_a_frame():
+    threading.Event().wait()
+
+def hang_like_run_2():
+    threading.Thread(target=waiting_for_a_frame, name="osv-enc-0", daemon=True).start()
+    print("shim: frame 2 done, and now nothing", flush=True)
+    time.sleep(600)
 
 video.convert = convert
 vb._decode_probe = lambda clip, want=None: want or "cuda"
@@ -626,12 +1000,36 @@ class TestWholeRun(unittest.TestCase):
             code, out, err, report = self._run(td, ["--all", "--out-dir", out_dir],
                                                _fake_pynvml())
             left = os.listdir(out_dir)
+            logs = {p.name: p.read_text() for p in Path(td, "report_logs").iterdir()}
         self.assertEqual(code, 1, err)
         self.assertEqual(left, [])                        # each output removed again
         ok = [n for n in vb.VARIANTS if n not in ("new_dp16", "new_p010")]
         for name in ok:
             self.assertRegex(out, rf"v100_bench: {name}: \d+\.\d\d fps")
             self.assertRegex(report, rf"\| `{name}` \| \d+\.\d\d \| \d+\.\d \|")
+        # the job's log alone carries every variant's figures
+        lines = [json.loads(ln[len(vb.RESULT_PREFIX):]) for ln in out.splitlines()
+                 if ln.startswith(vb.RESULT_PREFIX)]
+        self.assertEqual([d["variant"] for d in lines], list(vb.VARIANTS))
+        self.assertEqual([d["variant"] for d in lines if d["ok"]], ok)
+        by = {d["variant"]: d for d in lines}
+        self.assertEqual(by["new"]["profile"]["config"]["seam_engine"], "gpu")
+        self.assertIn("main.stitch", by["new"]["profile"]["stages"])
+        self.assertEqual(by["new"]["nvml"]["encs"]["max"], 3.0)
+        self.assertIn("never reached", by["new_dp16"]["error"])
+        # the injected failure: raised, cleaned up, and the same conversion run again
+        ft = by["new_fault"]["fault"]
+        self.assertEqual((ft["frame"], ft["problems"], ft["threads_left"]), (2, [], []))
+        self.assertEqual(by["new_fault"]["switches"], [["fault_frame", vb.FAULT_FRAME]])
+        self.assertEqual((ft["encs_after"], ft["encs_after_gc"]), (3.0, 3.0))   # the fake's
+        self.assertIn("with an exception raised in it after frame 2: `convert()` raised it "
+                      "0.000 s later, with 0 of its threads still alive", report)
+        self.assertIn("| NVENC sessions open (NVML, most seen) | 3 | 3 |", report)
+        self.assertIn("| this report | complete: 11 variants, 2 failed |", report)
+        # every child's whole log is kept beside the report, and a failure's is printed
+        self.assertEqual(sorted(logs), sorted(f"{n}.log" for n in ("preflight", *vb.VARIANTS)))
+        self.assertIn(f"| each variant's whole log | `{Path(td).resolve() / 'report_logs'}` |",
+                      report)
         # a switch the conversion never reached is a failure, not a quiet no-op
         self.assertIn("new_dp16: the harness switch dp_block=16 was never reached", err)
         self.assertIn("new_p010: decode did not run on NVDEC as 'p010le'", err)
@@ -643,6 +1041,69 @@ class TestWholeRun(unittest.TestCase):
         self.assertIn("| card memory in use before the first variant | 551 MiB |", report)
         self.assertRegex(report, r"\| `new` \|.*\| 551 \| n/a / n/a \| \d+ \| 80 / 80 \| "
                                  r"30 / 30 \| 40 / 40 \| 35 / 35 \|")
+
+    def test_a_variant_that_hangs_costs_its_limit_and_leaves_its_stacks(self):
+        """V100 run 2, off the card: events-mode variants hang, the others do not."""
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.dict(os.environ, {"SHIM_HANG": "baseline,new_seam_off"}):
+            t0 = time.time()
+            code, out, err, report = self._run(
+                td, ["--variants", "baseline", "new", "new_seam_off", "--out-dir", td,
+                     "--stall", "1.5"], _fake_pynvml())
+            took = time.time() - t0
+            log = Path(td, "report_logs", "baseline.log").read_text()
+        self.assertEqual(code, 1)
+        self.assertLess(took, 60)
+        self.assertRegex(out, r"v100_bench: new: \d+\.\d\d fps")       # the rest still ran
+        for name in ("baseline", "new_seam_off"):
+            self.assertRegex(err, rf"v100_bench: {name} FAILED: no progress in the 1\.5 s "
+                                  r"since frame [12] was reported \(--stall\): its threads' "
+                                  r"stacks are in its log; killed")
+            self.assertIn(f"v100_bench: {name}: the end of its log:", err)
+            self.assertIn(f"| `{name}` | failed |", report)
+        # where it was: both threads, by function, in the job's output, the report and the log
+        for text in (err, report, log):
+            self.assertIn("shim: frame 2 done, and now nothing", text)
+            self.assertIn("hang_like_run_2", text)
+            self.assertIn("waiting_for_a_frame", text)
+        self.assertEqual(err.count("hang_like_run_2"), 2 * log.count("hang_like_run_2"))
+        self.assertNotIn("the end of its log", out)
+        self.assertIn("| this report | complete: 3 variants, 2 failed |", report)
+        lines = [json.loads(ln[len(vb.RESULT_PREFIX):]) for ln in out.splitlines()
+                 if ln.startswith(vb.RESULT_PREFIX)]
+        self.assertEqual([(d["variant"], d["ok"]) for d in lines],
+                         [("baseline", False), ("new", True), ("new_seam_off", False)])
+        self.assertIn("--stall", lines[0]["stuck"])
+
+    def test_the_time_limit_is_per_variant(self):
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.dict(os.environ, {"SHIM_HANG": "new"}):
+            code, _out, err, report = self._run(
+                td, ["--variants", "new", "--out-dir", td, "--stall", "0", "--timeout", "4"],
+                _fake_pynvml())
+        self.assertEqual(code, 1)
+        self.assertIn("new FAILED: still running after 4 s (--timeout): its threads' stacks "
+                      "are in its log; killed", err)
+        self.assertIn("hang_like_run_2", report)
+
+    def test_a_child_does_not_wait_for_its_threads_to_leave(self):
+        # the result is on disk: the child leaves, whatever is still running in it
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.dict(os.environ, {"SHIM_LEAVES": "not-ours"}):
+            t0 = time.time()
+            code, _out, err, _report = self._run(
+                td, ["--variants", "new", "--out-dir", td, "--timeout", "30"], _fake_pynvml())
+            self.assertEqual(code, 0, err)
+            self.assertLess(time.time() - t0, 20)
+        # one of the converter's own left behind is a failure, by name
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.dict(os.environ, {"SHIM_LEAVES": "osv-enc-2"}):
+            code, _out, err, _report = self._run(
+                td, ["--variants", "new", "new_fault", "--out-dir", td, "--timeout", "30"],
+                _fake_pynvml())
+        self.assertEqual(code, 1)
+        self.assertIn("new FAILED: the conversion left threads running: osv-enc-2", err)
+        self.assertIn("new_fault FAILED: the conversion left threads running: osv-enc-2", err)
 
     def test_idle_engines_and_unreadable_counters_fail_the_run(self):
         fake = _fake_pynvml(enc=0.0)
@@ -671,6 +1132,96 @@ class TestWholeRun(unittest.TestCase):
         self.assertIn("converted files kept in", out)
 
 
+_PARENT = '''
+import functools, sys
+sys.path.insert(0, {tests!r})
+import test_v100_bench as t
+sys.modules["pynvml"] = t._fake_pynvml()
+t.vb.SAMPLE_S = 0.05
+t.vb.run_child = functools.partial(t.vb.run_child, script={shim!r})
+raise SystemExit(t.vb.main())
+'''
+
+
+@unittest.skipIf(sys.platform == "win32", "POSIX signals")
+class TestStoppedRun(unittest.TestCase):
+    """The benchmark as a real process that is stopped while a variant hangs.
+
+    Run 2 on the V100 ended this way (the job's limit), with no report and
+    no child log. NVML's answers and the conversion are the stand-ins of
+    ``TestWholeRun``; the processes and the signals are real.
+    """
+
+    def _start(self, td):
+        td = Path(td)
+        (td / "shim.py").write_text(_SHIM.format(tool=str(TOOL)))
+        (td / "parent.py").write_text(_PARENT.format(tests=str(ROOT / "tests"),
+                                                     shim=str(td / "shim.py")))
+        (td / "clip.OSV").write_bytes(b"")
+        proc = subprocess.Popen(
+            [sys.executable, str(td / "parent.py"), str(td / "clip.OSV"), "--report",
+             str(td / "report.md"), "--frames", "4", "--out-dir", str(td / "out"),
+             "--variants", "baseline", "new", "new_sync", "--timeout", "600", "--stall", "0"],
+            env=dict(os.environ, SHIM_HANG="new"), stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, start_new_session=True)
+        self.addCleanup(self._gone, proc)
+        log = td / "report_logs" / "new.log"
+        end = time.time() + 120
+        while time.time() < end and proc.poll() is None:
+            if log.exists() and "and now nothing" in log.read_text():
+                break
+            time.sleep(0.1)
+        else:
+            self.fail(f"the second variant never got to its hang: {proc.communicate()}")
+        return proc, td, log
+
+    @staticmethod
+    def _gone(proc):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)           # the harness and any child of it
+        except ProcessLookupError:
+            pass
+        proc.wait()
+        for f in (proc.stdout, proc.stderr):
+            f.close()
+
+    def test_the_report_is_on_disk_while_it_runs_and_survives_a_kill(self):
+        with tempfile.TemporaryDirectory() as td:
+            proc, td, log = self._start(td)
+            os.killpg(proc.pid, signal.SIGKILL)           # no chance to write anything
+            proc.wait()
+            report = (td / "report.md").read_text()
+            self.assertIn("| this report | in progress: 1 of 3 variants done; still to run: "
+                          "new, new_sync |", report)
+            self.assertRegex(report, r"\| `baseline` \| \d+\.\d\d \| \d+\.\d \|")
+            self.assertIn("shim: frame 2 done, and now nothing", log.read_text())
+            self.assertEqual(sorted(p.name for p in (td / "report_logs").iterdir()),
+                             ["baseline.log", "new.log", "preflight.log"])
+
+    def test_asked_to_stop_it_leaves_the_stacks_and_the_report(self):
+        with tempfile.TemporaryDirectory() as td:
+            proc, td, log = self._start(td)
+            t0 = time.time()
+            proc.send_signal(signal.SIGTERM)              # how a job is stopped
+            out, err = proc.communicate(timeout=60)
+            self.assertLess(time.time() - t0, 30)
+            self.assertEqual(proc.returncode, 1)
+            report = (td / "report.md").read_text()
+            kept = log.read_text()
+            self.assertEqual(os.listdir(td / "out"), [])  # the unfinished file is not left
+        self.assertIn("v100_bench: STOPPED during new; report written to", err)
+        for text in (err, kept):
+            self.assertIn("the benchmark was stopped; pid", text)
+            self.assertIn("hang_like_run_2", text)
+            self.assertIn("waiting_for_a_frame", text)
+        self.assertIn("| this report | stopped (signal 15) during `new`, variant 2 of 3; "
+                      "not finished: new, new_sync |", report)
+        self.assertRegex(report, r"\| `baseline` \| \d+\.\d\d \| \d+\.\d \|")
+        self.assertIn("new: the benchmark was stopped while it ran (signal 15); its log, with "
+                      "its threads' stacks:", report)
+        self.assertIn('v100_bench-result: {"variant":"baseline","ok":true', out)
+
+
 class TestReport(unittest.TestCase):
     HEAD = {"gpu": "Tesla V100-PCIE-16GB", "uuid": "GPU-x", "driver": "580.178.04",
             "clip": "/clip.OSV", "frames": 450, "start": 0, "code": "`abc1234`",
@@ -693,9 +1244,12 @@ class TestReport(unittest.TestCase):
         p = res["profile"]
         samples = [{"mem": 9000.0 + i, "sm": 80.0, "enc": 30.0, "membus": 35.0}
                    for i in range(4)]
+        done = _real_result(seam_engine="gpu")           # finished, then would not exit
+        done["error"] = "its result was written (13.57 fps) but the process did not exit"
         rows = [{"name": "new_dp16", "res": res, "samples": samples, "tail": ""},
                 {"name": "new", "res": {"error": "NVDEC utilisation was 0 %"}, "samples": [],
-                 "tail": "Traceback ...\nRuntimeError: boom\n"}]
+                 "tail": "Traceback ...\nRuntimeError: boom\n"},
+                {"name": "new_sync", "res": done, "samples": [], "tail": "Thread 0x01\n"}]
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "report.md"
             vb.write_report(path, dict(self.HEAD, idle_mib=None), self.PRE, rows,
@@ -714,6 +1268,30 @@ class TestReport(unittest.TestCase):
         self.assertIn("## Failures", text)
         self.assertIn("RuntimeError: boom", text)
         self.assertIn("kernels for sm_60 sm_70", text)
+        self.assertIn("| this report | complete |", text)
+        # a variant that measured and then hung is failed, with what it measured
+        dp = done["profile"]
+        self.assertIn("| `new_sync` | failed |", text)
+        self.assertIn(f"Its conversion did finish: {dp['fps']:.2f} fps, "
+                      f"{dp['ms_per_frame']:.1f} ms/frame over 4 frames", text)
+        self.assertIn("Thread 0x01", text)
+        self.assertFalse(path.with_name("report.md.part").exists())
+
+    def test_profile_faults_and_status_are_shown(self):
+        res = _real_result()
+        res["profile"]["faults"] = ["GPU timeline switched off at frame_end: RuntimeError: x"]
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "report.md"
+            vb.write_report(path, dict(self.HEAD, status="in progress: 1 of 6 variants done",
+                                       logs="/reports/report_logs"), self.PRE,
+                            [{"name": "new", "res": res, "samples": [{"encs": 4.0}],
+                              "tail": ""}], [])
+            text = path.read_text()
+        self.assertIn("**The profile recorded faults** (the conversion carried on): "
+                      "`GPU timeline switched off at frame_end: RuntimeError: x`.", text)
+        self.assertIn("| this report | in progress: 1 of 6 variants done |", text)
+        self.assertIn("| each variant's whole log | `/reports/report_logs` |", text)
+        self.assertIn("NVENC sessions open on the card: at most 4 at once (1 samples).", text)
 
 
 class TestCommandLine(unittest.TestCase):
@@ -727,10 +1305,21 @@ class TestCommandLine(unittest.TestCase):
         for argv in (["clip.OSV"], ["--report", "r.md"],
                      ["clip.OSV", "--report", "r.md", "--variants", "new", "newish"],
                      ["clip.OSV", "--report", "r.md", "--frames", "0"],
-                     ["clip.OSV", "--report", "r.md", "--timeout", "0"]):
+                     ["clip.OSV", "--report", "r.md", "--timeout", "0"],
+                     ["clip.OSV", "--report", "r.md", "--stall", "-1"]):
             code, _out, err = _run_main(argv, _fake_pynvml())
             self.assertEqual(code, 2, argv)
             self.assertIn("error:", err)
+
+    def test_limits_are_sized_to_the_card(self):
+        # run 2: 84 s and 155 s for 450 frames; a hang must not cost half an hour
+        self.assertEqual(vb.variant_timeout(450), 600.0)
+        self.assertEqual(vb.variant_timeout(30), 600.0)
+        self.assertEqual(vb.variant_timeout(1800), 1950.0)
+        self.assertLessEqual(vb.FIRST_FRAME_S, vb.VARIANT_TIMEOUT_S)
+        self.assertLess(vb.STALL_S, vb.FIRST_FRAME_S)
+        # every variant hanging at frame 30, as five did: --all in well under an hour
+        self.assertLess(len(vb.VARIANTS) * (60 + vb.STALL_S + vb.DUMP_WAIT_S), 3600 * 0.75)
 
     def test_folders(self):
         with tempfile.TemporaryDirectory() as td:
