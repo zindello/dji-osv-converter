@@ -300,6 +300,17 @@ DECODE_WORKER_QUEUE = 3
 PINNED_INPUT_SLOTS = 16
 ASYNC_D2H_SLOTS = 6
 
+# [CONVENTION] How often (seconds) a pipeline thread blocked on a queue looks
+# up to see whether the conversion was abandoned. It bounds how long a failed
+# conversion takes to stop its threads; a waiting thread costs nothing in
+# between (a timed lock wait, woken at once when work arrives).
+PIPELINE_POLL_S = 0.25
+# [ASSUMED] How long (seconds) a failed conversion waits for its decode and
+# encode threads to stop before it gives up on them, says so and leaves the
+# output open. A thread is at most one decode or encode call (tens of ms at
+# 8K; an NVENC session's first call about a second) from its next look.
+PIPELINE_STOP_S = 30.0
+
 # [ASSUMED] Frames at the start of a conversion left out of the per-stage
 # profile (profile.py): kernel compilation, pool allocation and encoder
 # start-up land there and would otherwise inflate a short clip's averages.
@@ -325,7 +336,7 @@ __all__ = [
     "RS_SIGMA", "RS_TABLE_DS", "RS_READOUT", "RS_ROW_DIR", "RS_SIGN",
     "TRC_GAMMA", "TRC_GAMMA_FALLBACK", "BITRATE_BPP",
     "GPU_ENGINES", "GPU_ENGINES_DEFAULT", "gpu_engines",
-    "ENC_CHUNK_SECONDS", "PIPELINE_QUEUE_FRAMES",
+    "ENC_CHUNK_SECONDS", "PIPELINE_QUEUE_FRAMES", "PIPELINE_POLL_S", "PIPELINE_STOP_S",
     "DECODE_WORKER_QUEUE", "PINNED_INPUT_SLOTS", "ASYNC_D2H_SLOTS",
     "CUVID_PROBE_PACKETS", "PROFILE_WARMUP_FRAMES",
 ]

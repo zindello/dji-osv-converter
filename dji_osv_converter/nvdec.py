@@ -46,6 +46,14 @@ def _nvidia_linux() -> bool:
     return sys.platform == "linux" and Path("/dev/nvidiactl").exists()
 
 
+def _close_quietly(container) -> None:
+    if container is not None:
+        try:
+            container.close()
+        except Exception as e:           # noqa: BLE001
+            logger.warning("closing a decode container: %s: %s", type(e).__name__, e)
+
+
 def _queue_put(q, item, stop, timeout=0.25) -> bool:
     """Blocking put that gives up when the consumer has gone away."""
     while not stop.is_set():
@@ -134,6 +142,7 @@ def cuda_worker(path, si: int, start: int, count: int | None, q, stop):
     surfaces on a private stream.
     """
     import torch
+    c = None
     try:
         side = torch.cuda.Stream()
         c, s, rate, tb = _open_stream(path, si, start, hwaccel=hwaccel_primary())
@@ -163,10 +172,13 @@ def cuda_worker(path, si: int, start: int, count: int | None, q, stop):
                 ok = _queue_put(q, (idx, (Y, UV)), stop)
             if not ok:
                 break
-        c.close()
     except Exception as e:
         _queue_put(q, e, stop)
     finally:
+        # not left to the frame's lifetime: an exception's traceback keeps
+        # this frame, and with it the decoder and the device tensors
+        frames = fr = Y = UV = None       # noqa: F841
+        _close_quietly(c)
         _queue_put(q, None, stop)
 
 
@@ -208,6 +220,7 @@ def cuvid_worker(path, si: int, start: int, count: int | None, q, stop,
     planes are staged into pinned memory HERE, on the decode thread, so the
     stitch thread gets a true async upload instead of a pageable copy.
     """
+    c = ctx = None
     try:
         c, s, rate, tb = _open_stream(path, si, start)
         ctx = av.CodecContext.create("hevc_cuvid", "r")
@@ -253,8 +266,11 @@ def cuvid_worker(path, si: int, start: int, count: int | None, q, stop,
             for fr in ctx.decode(None):  # drain the decoder
                 if emit(fr):
                     break
-        c.close()
     except Exception as e:               # surface in the consumer
         _queue_put(q, e, stop)
     finally:
+        # not left to the frame's lifetime: an exception's traceback keeps
+        # this frame, and with it the cuvid session
+        ctx = frs = fr = None            # noqa: F841
+        _close_quietly(c)
         _queue_put(q, None, stop)

@@ -31,26 +31,67 @@ def prefetch(gen, size: int = 4):
     import queue
     import threading
 
+    from .constants import PIPELINE_POLL_S, PIPELINE_STOP_S
+
     q: "queue.Queue" = queue.Queue(maxsize=size)
     sentinel = object()
+    stop = threading.Event()             # the consumer has gone away
+
+    def put(item) -> bool:
+        while not stop.is_set():
+            try:
+                q.put(item, timeout=PIPELINE_POLL_S)
+                return True
+            except queue.Full:
+                continue
+        return False
 
     def worker():
         try:
             for item in gen:
-                q.put(item)
+                if not put(item):
+                    break
         except Exception as e:               # surface producer errors downstream
-            q.put(e)
+            put(e)
         finally:
-            q.put(sentinel)
+            # `gen` runs on this thread, so it is closed here: its own
+            # clean-up (stop the decode workers, close the containers)
+            # happens now rather than whenever it is collected
+            try:
+                close = getattr(gen, "close", None)
+                if close is not None:
+                    close()
+            except Exception as e:           # noqa: BLE001
+                logger.warning("closing the decoder: %s: %s", type(e).__name__, e)
+            put(sentinel)
 
-    threading.Thread(target=worker, daemon=True).start()
-    while True:
-        item = q.get()
-        if item is sentinel:
-            break
-        if isinstance(item, Exception):
-            raise item
-        yield item
+    def drain():
+        while True:
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                return
+
+    t = threading.Thread(target=worker, name="osv-prefetch", daemon=True)
+    t.start()
+    try:
+        while True:
+            item = q.get()
+            if item is sentinel:
+                break
+            if isinstance(item, Exception):
+                raise item
+            yield item
+    finally:
+        # also reached when the consumer stops early (close(), an exception
+        # in its loop): the worker must not stay blocked on a full queue
+        # holding decoded frames and an open decoder
+        stop.set()
+        drain()
+        t.join(PIPELINE_STOP_S)
+        drain()
+        if t.is_alive():
+            logger.error("the decode thread did not stop within %g s", PIPELINE_STOP_S)
 
 
 def _hwaccel():
@@ -167,16 +208,18 @@ def _iter_pairs_threaded(path, start: int, count: int | None, worker,
     """
     import threading
 
-    from .constants import DECODE_WORKER_QUEUE
+    from .constants import DECODE_WORKER_QUEUE, PIPELINE_STOP_S
 
     stop = threading.Event()
     qa: "queue.Queue" = queue.Queue(maxsize=DECODE_WORKER_QUEUE)
     qb: "queue.Queue" = queue.Queue(maxsize=DECODE_WORKER_QUEUE)
     workers = [
         threading.Thread(target=worker,
-                         args=(path, 0, start, count, qa, stop, *wargs), daemon=True),
+                         args=(path, 0, start, count, qa, stop, *wargs),
+                         name="osv-decode-0", daemon=True),
         threading.Thread(target=worker,
-                         args=(path, 1, start, count, qb, stop, *wargs), daemon=True),
+                         args=(path, 1, start, count, qb, stop, *wargs),
+                         name="osv-decode-1", daemon=True),
     ]
     for w in workers:
         w.start()
@@ -199,12 +242,25 @@ def _iter_pairs_threaded(path, start: int, count: int | None, worker,
                 b = next_item(qb)
     finally:
         stop.set()
-        for q in (qa, qb):                # unblock workers stuck on a full queue
-            while not q.empty():
-                try:
-                    q.get_nowait()
-                except queue.Empty:
-                    break
+
+        def drain():                      # unblock workers stuck on a full queue
+            for q in (qa, qb):
+                while True:
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        break
+
+        drain()
+        # wait for both to let go of their decoder (they look at `stop`
+        # between frames), then drop what they queued meanwhile
+        for w in workers:
+            w.join(PIPELINE_STOP_S)
+        drain()
+        alive = [w.name for w in workers if w.is_alive()]
+        if alive:
+            logger.error("decode workers did not stop within %g s: %s",
+                         PIPELINE_STOP_S, ", ".join(alive))
 
 
 def iter_pairs(path: str | Path, start: int = 0, count: int | None = None,
