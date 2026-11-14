@@ -1403,6 +1403,25 @@ class GpuStitcher:
                     (torch.empty((self.H, self.W), dtype=torch.uint16).pin_memory(),
                      torch.empty((self.H // 2, self.W), dtype=torch.uint16).pin_memory()))
 
+    def abandon_async(self) -> None:
+        """After a failed conversion: wait for the device, forget the D2H slots.
+
+        Frames of the failed run that were never released still hold pinned
+        slots of the pool; this stitcher is kept for the next file
+        (``reuse``), which would find the pool short and wait on it forever
+        (``st.wait_slot``). The next ``stitch_yuv_async`` builds a fresh pool
+        and stream. The device is synchronised first, so no copy is still
+        writing into a slot when its memory goes.
+        """
+        try:
+            if self.dev.type == "cuda":
+                torch.cuda.synchronize(self.dev)
+            elif self.dev.type == "mps":
+                torch.mps.synchronize()
+        finally:
+            self._out_pool = None
+            self._down_stream = None
+
     def stitch_yuv_async(self, y0: np.ndarray, y1: np.ndarray, R: np.ndarray,
                          exposure: bool = False, wb: bool = False, rs=None,
                          seam_flow=False):

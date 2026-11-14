@@ -128,7 +128,7 @@ class TestTestFrame(unittest.TestCase):
             vb.p010_test_frame(64, 32)
         self.assertEqual(spy.call_count, 1)
         self.assertIn("return _p010_av_frame(width, height, planes)",
-                      inspect.getsource(video._convert))
+                      inspect.getsource(video._convert_run))
 
     def test_builder_copies_the_planes(self):
         """Odd line sizes and both plane sources (numpy, CPU tensors)."""
@@ -188,7 +188,7 @@ class TestAgainstThePackage(unittest.TestCase):
         self.assertEqual((kw["profile"], kw["seam_engine"], kw["codec"]), ("sync", "cpu", "x"))
 
     def test_the_profile_carries_what_the_checks_read(self):
-        note = inspect.getsource(video._convert)
+        note = inspect.getsource(video._convert_run)
         note = note[note.index("prof.note("):]
         keys = {"device", "codec", "decode"}
         for _d, over, _sw in vb.VARIANTS.values():
@@ -209,7 +209,7 @@ class TestSwitches(unittest.TestCase):
     """The harness-only switches, set on the real modules."""
 
     def test_decode_switch_replaces_what_convert_reads(self):
-        self.assertIn("gpu_decode_fmt", video._convert.__code__.co_names)
+        self.assertIn("gpu_decode_fmt", video._convert_run.__code__.co_names)
         applied = []
         with mock.patch.object(video, "gpu_decode_fmt", video.gpu_decode_fmt):
             vb.apply_switches({"decode": "p010le"}, applied)
