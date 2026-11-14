@@ -3,15 +3,16 @@
 Branch `fable/gpu-offload`, from `ee1e170` (the commit production runs).
 Written 13–15 November 2026.
 
-**Read this first.** Almost nothing here has run on an NVIDIA card. Every
-number marked *measured* was measured on the development Mac (M3, 8 cores,
-Apple MPS, VideoToolbox) or is quoted from the V100 measurements already in
-`docs/architecture.md`. Every V100 figure for the new code is a *prediction*,
-and says so, with one exception: two variants of the benchmark have run on the
-V100 (14 November), and their two figures are under "On the V100 so far",
-with the hang that stopped the other variants and what was done about it.
-`tools/v100_bench.py` exists to replace the predictions with measurements; the
-command is at the end.
+**Read this first.** The document was written in three steps and keeps all
+three. The analysis and the predictions ("Where the 222 ms went" to "Memory")
+were made on the development Mac (M3, 8 cores, Apple MPS, VideoToolbox) before
+anything had run on an NVIDIA card; they are left as written, with what the
+card then said beside them. The card's own measurements are under "On the V100
+so far" (four runs of `tools/v100_bench.py`, 14 November). "Real time" is the
+work since: Josh's goal of 15 November, what the measurements say stands in
+the way, and the candidates that are in the code but **have not run on the
+card yet**. Every number says which machine it came from; an estimate is
+called an estimate.
 
 ## Summary
 
@@ -27,19 +28,32 @@ command is at the end.
 - Measured on the M3 at production settings: **3.34 → 5.65 fps** end to end
   (299 → 177 ms per frame); the stitch thread's CPU time fell from 43.2 to
   9.9 ms per frame. Seam off is 9.35 fps on the same machine.
-- **Predicted on the V100: 10–14 fps, most likely about 12** (4.5 today), and
-  15–19 fps with `seam_flow` off. The reasoning is in "Predicted V100 speed".
-  The hard ceiling stays at about 28 fps: the card has one NVDEC engine and
-  two 3840×3840 streams to decode.
-- What is left is GPU time in the single-pass sampler, which this branch did
-  not restructure. "Next steps" ranks what would cut it.
+- **Measured on the V100 at production settings: 4.44 → 18.57 fps** (225.2 →
+  53.8 ms per frame; run 4, 450 frames), inside the lease (card peak
+  10,416 MiB of 12,000). The prediction had been 10–14 fps.
+- **The goal is now real time: the clips are 29.97 fps, so 33.4 ms per frame.**
+  With the seam repair off the same pipeline runs at 31.1 fps, and there it is
+  the card's one NVDEC engine that sets the pace, not the stitch: the ceiling
+  on this card is about 31–32 fps, 4 to 6 % above real time. With the seam
+  repair on, the limiter is the stitch thread, and most of what it does is
+  launch the seam repair's several hundred small kernels (36.6 ms of CPU time
+  a frame on that one thread; the card itself is busy less than half the
+  time). "Real time" has the diagnosis, the two opt-in ways of taking those
+  launches off the critical path (`seam_threads`, bit-identical output;
+  `seam_compile`, rounding-level differences), and the benchmark variants that
+  will say on the card whether either reaches 30 fps.
 - Output outside the seam belt is **bit-identical** to `ee1e170`. Inside the
-  belt the pixels differ, because the optical flow is a different algorithm;
-  seam quality by every measure we have is level with the CPU version. Numbers
-  and the viewer are under "Quality".
+  belt the pixels differ, because the optical flow is a different algorithm.
+  Measured in motion it is as steady and as sharp as the CPU version, and it
+  leaves slightly more mismatch across the join (0.5 to 6 %) on every window:
+  close, not identical, and Josh's to judge. Numbers and the viewer are under
+  "Quality".
 - A bug in the shipped seam repair turned up on the way: the morph moves each
   lens *away* from the other. The fix is opt-in (`seam_morph="corrected"`),
-  because it changes the look. See "The morph direction".
+  because it changes the look. It costs nothing in speed on the card (18.65
+  against 18.57 fps). See "The morph direction".
+- The seam has now been measured **in motion** as well as on stills, for both
+  engines and both morph directions: "Quality", "In motion".
 
 ## Where the 222 ms went
 
@@ -173,6 +187,8 @@ factors are built once and the level grid's rotation is filled by scalar.
 |---|---|---|
 | `seam_engine` | `None`: `"gpu"` on CUDA and MPS with `single_pass`, else `"cpu"` | where the seam stack runs |
 | `seam_morph` | `"legacy"` | `"corrected"` fixes the morph direction (changes the look) |
+| `seam_threads` | `0` | worker threads that run the seam stack ahead of the stitch; bit-identical output ("Real time") |
+| `seam_compile` | `False` | the seam estimator and path as compiled graphs; rounding-level differences in the belt ("Real time") |
 | `profile` | `True` | the two log lines |
 
 Levelling, resolution, bit depth, `single_pass`, `lens_interp`, `seam_flow`,
@@ -286,6 +302,24 @@ launches cost more than 25 µs each on this host (then `st.seam_est` and
 `st.seam_dp` show tens of milliseconds of `cpu`); or decode is not running as
 `cuda`.
 
+**What the card said (run 4).** 18.57 fps, not 10–14, and the prediction was
+wrong twice, in opposite directions:
+
+| Part of the new frame | predicted ms | measured ms on the V100 |
+|---|---:|---:|
+| Sampler: split, level grid, sample, blend, pack (card time) | 52–61 | **17.1** (`new_sync`) |
+| Seam, the heavy kernels: warp, fields, band write (card time) | 11–13 | **3.0** |
+| Host: launching the frame's kernels (stitch thread's CPU time) | 13–20 | **36.6** |
+| Stitch thread per frame | 70–84 | **50.0** |
+| With `seam_flow` off | 15–19 fps | **31.1 fps** |
+
+The V100 is about three times faster against the M3 on the full-frame kernels
+than the calibration assumed (they are memory-bound, as the paragraph above
+allowed), and a kernel launch on the Ivy Bridge host costs about 43 µs of CPU
+time, not 16–20 (31.7 ms for the seam stack's roughly 730 launches). So the
+frame on the card is no longer waiting for arithmetic. It is waiting for
+Python to hand the card its work. "Real time" starts from there.
+
 ### Memory
 
 Not measurable here: MPS keeps no peak counters and the Mac has none of the
@@ -300,6 +334,13 @@ NVDEC and NVENC allocations. What can be said:
   all of it does, about 9,250 MiB. **Both are inside the 12,000 MiB lease**,
   the first with less than 500 MiB to spare. This is an estimate until the
   harness's "card peak" column is read.
+
+**Measured on the card (run 4):** `baseline` peaks at 11,088 MiB, `new` at
+**10,416 MiB**, 1,584 MiB inside the lease; this process's torch allocator
+peaks at 3,862 MiB allocated and 4,528 reserved, so more than half of the
+card's figure is NVDEC, the NVENC sessions and the CUDA context. One NVENC
+session instead of three peaks at 7,862 MiB: each session costs about
+1,270 MiB of the card.
 
 ## The flow
 
@@ -413,15 +454,179 @@ How to read that:
   flow; with `seam_morph="corrected"` the new engine has the lowest mismatch
   on all five windows.
 
-This is five frames. It has not been judged in motion: temporal stability of
-the seam (flicker of the path from frame to frame) was not measured for either
-engine, and the outputs in `ab_out/perf/` (100 frames each engine, clip
-`0017`) should be watched before this ships.
+That table is five single frames. The seam has since been measured over
+consecutive frames, below.
+
+### In motion
+
+Tool: `tools/seam_motion.py` (15 Nov). It renders 60 consecutive frames (two
+seconds) of each of the five standing windows at full 8K, plain levelling, on
+the Mac (MPS), once per variant:
+
+| Variant | Flow engine | Morph | What it is |
+|---|---|---|---|
+| `ee1e170` | CPU (DIS) | legacy | production today |
+| `new` | GPU (LK) | legacy | this branch's default: the candidate |
+| `new_corrected` | GPU (LK) | corrected | the candidate with `seam_morph="corrected"` |
+| `cpu_corrected` | CPU (DIS) | corrected | the morph fix on production's engine, to tell the engine from the morph |
+| `seam_off` | none | none | the static blend, as a floor |
+
+Measured on every frame, in the seam belt only, split into the part within
+60° of the horizon ("mid") and the rest ("polar", the zenith and the nadir
+where the mount is):
+
+- **Mismatch after the stack**: mean absolute difference between the two
+  lenses along the join once the repair has run, in 10-bit codes. What the
+  stack exists to lower.
+- **Flicker**: mean |Y[t-1] - 2·Y[t] + Y[t+1]|, in 10-bit codes. A seam that
+  jumps from frame to frame raises it; steady motion does not. The footage is
+  not stabilised here, so the absolute value is mostly the scene: only the
+  difference between variants on the same frames means anything.
+- **Sharpness**: variance of the Laplacian. A repair that smears the belt
+  lowers it.
+- **Against DJI's export**, where one exists (base_f10, worst_f230): SSIM and
+  PSNR in the belt, at half resolution and 8 bits, DJI's frame rotated into
+  our layout and tone-matched first. A weak instrument (the two pipelines
+  differ in colour and sharpening everywhere, SSIM 0.58 to 0.81), usable for
+  differences between our variants and for nothing absolute.
+
+Each variant is compared with `ee1e170` frame by frame; a difference is called
+"equal" when its mean is within two standard errors. Consecutive frames are
+not independent, so that test is generous to small differences: it calls real
+some things that are not. Everything is in `ab_out/seam_motion/report.md`
+(the tables below are its means) and `metrics.json` (every frame).
+
+Mismatch after the stack (before it, in brackets), 10-bit codes, lower is
+better:
+
+| Window | before | `ee1e170` | `new` | `new_corrected` | `cpu_corrected` |
+|---|---:|---:|---:|---:|---:|
+| base_f10 | (79.81) | 63.88 | 64.71 | **47.00** | 49.52 |
+| worst_f230 (tumble) | (54.23) | 54.74 | 55.18 | **40.94** | 42.01 |
+| light_0011_f10 | (37.80) | 36.95 | 39.17 | **27.97** | 32.04 |
+| dark_0021_f1349 | (87.33) | 93.89 | 94.35 | 63.09 | **62.98** |
+| normal_0017_f1229 | (34.99) | 32.25 | 32.97 | **25.41** | 26.25 |
+
+Flicker, 10-bit codes, lower is better, belt mid / belt polar:
+
+| Window | `ee1e170` | `new` | `new_corrected` | `cpu_corrected` | `seam_off` |
+|---|---:|---:|---:|---:|---:|
+| base_f10 | 75.58 / 37.01 | 75.26 / 34.83 | 74.11 / 36.05 | 74.04 / 35.64 | 71.93 / 27.90 |
+| worst_f230 | 95.73 / 36.95 | 95.75 / 36.25 | 96.77 / 35.92 | 96.60 / 34.83 | 94.30 / 29.05 |
+| light_0011_f10 | 59.66 / 49.57 | 59.50 / 49.77 | 60.01 / 48.71 | 60.07 / 50.07 | 58.66 / 43.79 |
+| dark_0021_f1349 | 208.84 / 203.45 | 208.57 / 205.03 | 209.22 / 201.11 | 209.18 / 202.08 | 204.25 / 189.52 |
+| normal_0017_f1229 | 36.30 / 39.21 | 35.96 / 21.29 | 35.80 / 19.80 | 35.97 / 35.11 | 35.02 / 18.91 |
+
+Sharpness, belt mid, higher is better:
+
+| Window | `ee1e170` | `new` | `new_corrected` | `cpu_corrected` | `seam_off` |
+|---|---:|---:|---:|---:|---:|
+| base_f10 | 951.5 | 949.2 | 927.4 | 929.8 | 887.1 |
+| worst_f230 | 2277.7 | 2274.3 | 2233.2 | 2227.0 | 2162.5 |
+| light_0011_f10 | 1922.4 | 1918.7 | 1928.3 | 1926.3 | 1854.0 |
+| dark_0021_f1349 | 4902.5 | 4893.8 | 4808.6 | 4799.4 | 4498.6 |
+| normal_0017_f1229 | 901.3 | 899.7 | 901.8 | 904.0 | 882.6 |
+
+Against DJI's export, belt mid / belt polar, higher is better:
+
+| Window, measure | `ee1e170` | `new` | `new_corrected` | `cpu_corrected` | `seam_off` |
+|---|---:|---:|---:|---:|---:|
+| base_f10, SSIM | 0.6418 / 0.7968 | 0.6421 / 0.7925 | 0.6397 / 0.7967 | 0.6400 / 0.7964 | 0.6452 / 0.8090 |
+| base_f10, PSNR dB | 19.38 / 21.22 | 19.33 / 21.02 | 19.46 / 21.22 | 19.46 / 21.22 | 19.58 / 21.69 |
+| worst_f230, SSIM | 0.5829 / 0.7894 | 0.5837 / 0.7841 | 0.5809 / 0.7950 | 0.5815 / 0.7873 | 0.5816 / 0.8112 |
+| worst_f230, PSNR dB | 19.41 / 21.97 | 19.41 / 21.56 | 19.41 / 22.32 | 19.40 / 21.87 | 19.48 / 23.70 |
+
+DJI's own flicker in the belt relative to the rest of its frame, on the same
+frames: 1.070 on base_f10 and 0.981 on worst_f230. Ours: `ee1e170` 1.106 and
+0.981, `new` 1.102 and 0.981, `new_corrected` 1.084 and 0.991, `seam_off`
+1.053 and 0.968.
+
+**The candidate (`new`) against production (`ee1e170`), plainly:**
+
+| Window | Mismatch after the stack | Flicker, mid | Flicker, polar | Sharpness | Against DJI |
+|---|---|---|---|---|---|
+| base_f10 | **worse**, +0.84 codes (1.3 %) | equal | better, -2.2 | equal | mid: SSIM equal, PSNR -0.05 dB worse; polar: **worse**, -0.004 SSIM, -0.20 dB |
+| worst_f230 | **worse**, +0.44 (0.8 %) | equal | equal | worse, -0.15 % | mid: SSIM +0.0008 better, PSNR equal; polar: **worse**, -0.005 SSIM, -0.41 dB |
+| light_0011_f10 | **worse**, +2.22 (6.0 %) | better, -0.15 | equal | worse, -0.19 % | no export |
+| dark_0021_f1349 | **worse**, +0.46 (0.5 %) | better, -0.27 | equal | equal | no export |
+| normal_0017_f1229 | **worse**, +0.72 (2.2 %) | equal | better, -17.9 (39.2 → 21.3) | worse, -0.18 % | no export |
+
+So the candidate is **not equal everywhere**. It is as steady as production
+or steadier on every window, and much steadier at the poles of the normal
+window, where production's CPU flow adds 20 codes of flicker to the static
+blend and the GPU flow adds 2. It is as sharp to within 0.2 %. But it leaves
+slightly more mismatch across the join on all five windows (0.4 to 2.2 codes,
+0.5 to 6 %, on 70 to 97 % of frames), and near the poles it sits slightly
+further from DJI's export on both windows that have one. Those are small, they
+are in the direction of "worse", and whether they can be seen is Josh's call
+from the panels: the numbers do not say the candidate is free.
+
+The cause is known and is the same one the stills showed: the legacy morph
+moves each lens away from the other, so a larger flow (LK finds more than DIS
+on these scenes) leaves a larger mismatch. With the morph corrected the order
+reverses, on the same engine.
+
+**The corrected morph (`new_corrected`) against production, plainly:**
+
+| Window | Mismatch after the stack | Flicker, mid | Flicker, polar | Sharpness | Against DJI |
+|---|---|---|---|---|---|
+| base_f10 | **better**, -16.9 codes (26 %) | better, -1.47 | equal | **worse**, -2.5 % | mid: SSIM -0.002 worse, PSNR equal; polar: equal |
+| worst_f230 | **better**, -13.8 (25 %) | **worse**, +1.05 (1.1 %) | equal | **worse**, -2.0 % | mid: SSIM -0.002 worse, PSNR equal; polar: better, +0.006 SSIM, +0.35 dB |
+| light_0011_f10 | **better**, -9.0 (24 %) | **worse**, +0.35 (0.6 %) | equal | better, +0.3 % | no export |
+| dark_0021_f1349 | **better**, -30.8 (33 %) | **worse**, +0.38 (0.2 %) | better, -2.3 | **worse**, -1.9 % | no export |
+| normal_0017_f1229 | **better**, -6.8 (21 %) | better, -0.49 | better, -19.4 | equal | no export |
+
+The corrected morph lowers the mismatch on every one of the 300 frames, by a
+fifth to a third. It pays for that with about 2 % of belt sharpness on three
+windows and a little more flicker at mid latitudes on the three stress
+windows (light, dark, tumble), and it is no closer to DJI at mid latitudes.
+It is a different look, not a free win, which is why it stays opt-in and why
+the choice is Josh's. `cpu_corrected` moves the same way as `new_corrected`
+on mismatch, mid-latitude flicker and sharpness on every window, so those
+differences are the morph, not the engine. The steadier poles on the normal
+window are the engine: the CPU flow flickers there with either morph (39.2
+legacy, 35.1 corrected, against 18.9 for the static blend).
+
+Two things the floor says. The static blend (`seam_off`) has the least
+flicker and is the closest to DJI on most of the DJI measures, and it is 2 to
+8 % softer in the belt and leaves the whole mismatch in place; the repair
+buys sharpness and alignment with a few codes of flicker (mid +0.8 to +5.0,
+polar +0.9 to +20, depending on window and variant). And on the dark and
+tumble windows the legacy morph leaves the mismatch where it found it or
+worse (dark 87.3 → 93.9, tumble 54.2 → 54.7), on either engine: on that
+footage only the corrected morph improves the join.
+
+To look, not read: `ab_out/seam_motion/panel_<window>.mp4` (gitignored), one
+per window. Three columns, `ee1e170` | `new` | `new_corrected`, two rows (the
+left and the right seam), 640 × 540 crops at 1:1 pixels, 60 frames at the
+clip's rate. Longer ones (150 frames, five seconds) for the three stress
+windows are in `ab_out/seam_motion_long/`, with their own report. Over those
+150 frames the verdicts are the same: `new` against `ee1e170`, mismatch +0.32
+(tumble), +0.75 (light), +0.38 (dark) codes worse, flicker equal on all
+three, sharpness equal on two and 0.2 % lower on light; `new_corrected`,
+mismatch -12.5, -9.9, -30.4 better, mid-latitude flicker +1.09, +0.16, +0.38
+worse, polar flicker equal (tumble) or better (light, dark), sharpness
+-2.2 % (tumble) and -2.3 % (dark), equal on light.
+
+What this does not settle:
+
+- It ran on the Mac. The engine is the same code on the card, but MPS is not
+  bit-deterministic and the card's output has not been compared with the
+  Mac's; the next card run's outputs, kept with `--keep-only new
+  new_corrected`, are the card's own.
+- Plain levelling, not `rocksteady_horizon`. With stabilisation the seam
+  moves across the output, so a residual that sits still here sweeps there.
+  The card's kept outputs are at production settings.
+- Two seconds a window, five windows, four clips.
+- No measure here is a person's eye. A 1 % change in flicker or 2 % in
+  Laplacian variance may be invisible or may be the thing Josh notices.
 
 ## On the V100 so far
 
-The harness has been run on the card twice, by the offcuts bench Job. Neither
-run finished, and each found a fault that the Mac could not show.
+The harness has been run on the card four times, by the offcuts bench Job
+(14 November). The first two did not finish, and each found a fault that the
+Mac could not show; the third and fourth ran clean, and their figures are at
+the end of this section.
 
 **Run 1** stopped in the preflight, on a PyAV call that had only ever been
 stubbed in the tests. Fixed in `98119d9`; the preflight has passed since.
@@ -436,7 +641,7 @@ passed: NVDEC into device memory, torch 2.14.1+cu126, an 8K 10-bit
 | `baseline_sync` | sync | **4.32 fps, 231.6 ms per frame** (155 s in all) |
 | `baseline`, `new`, `new_seam_off`, `ref_static`, `new_dp16` | events | hung; killed at the 1800 s limit |
 
-Those two lines are the only V100 measurements of this branch, and they come
+Those two lines were all run 2 measured, and they come
 from the Job's log: the per-stage tables were lost with the run. They are
 sync-mode figures, so the card was made to wait around every stage; the
 pipeline's own speed is not known yet. What they do show is the seam work
@@ -493,22 +698,296 @@ collection, and the same conversion then ran to the end in the same process
 (90 frames). Throughput is unchanged by the abort checks: 6.26 and 6.89 fps
 against 6.31 and 6.83 at `3dd556c` (8K, 150 frames, two runs each).
 
+**Run 3** (at `5be3c41`, three variants) was the first clean one: `baseline`
+4.30 fps, `new` 18.45 fps, and `new_fault` proved the clean-up on the card: the
+injected exception came out of `convert()` in 0.519 s with none of the
+converter's threads and no NVENC session left, and the same conversion then
+ran in the same process at 18.80 fps.
+
+**Run 4** (at `5be3c41`, source digest `b0374ee0cb2a`, all 11 variants, none
+failed, 995 s). The clip is 29.97 fps, 450 frames from frame 0, at production
+settings except where the variant says otherwise; fps is steady state (30
+warm-up frames left out); utilisation is NVML's over the whole process, set-up
+included, so it understates the steady state (the harness now reports the
+steady state separately).
+
+| variant | fps | ms/frame | CPU cores | card peak MiB | SM % mean / max | NVDEC % mean / max |
+|---|---:|---:|---:|---:|---:|---:|
+| `baseline` (the `ee1e170` path) | 4.44 | 225.2 | 1.89 | 11088 | 14 / 54 | 7 / 90 |
+| **`new`** | **18.57** | **53.8** | 3.85 | 10416 | 20 / 74 | 15 / 63 |
+| `new_seam_off` | 31.11 | 32.1 | 5.12 | 10362 | 16 / 92 | 18 / 100 |
+| `ref_static` (plain, two-pass, seam off: the layout of August) | 31.84 | 31.4 | 5.32 | 9118 | 14 / 85 | 17 / 100 |
+| `new_sync` (sync profile; fps not comparable) | 13.18 | 75.9 | 2.67 | 10190 | 19 / 60 | 11 / 41 |
+| `baseline_sync` (sync profile; fps not comparable) | 4.30 | 232.7 | 1.78 | 10996 | 15 / 31 | 7 / 54 |
+| `new_fault` (after the injected fault) | 18.84 | 53.1 | 3.94 | 11336 | 19 / 73 | 14 / 59 |
+| `new_corrected` (`seam_morph="corrected"`) | 18.65 | 53.6 | 3.75 | 10416 | 19 / 72 | 14 / 60 |
+| `new_dp16` (seam path in blocks of 16, not 64) | 16.37 | 61.1 | 3.54 | 10070 | 17 / 54 | 14 / 98 |
+| `new_p010` (decode to system memory) | 18.43 | 54.3 | 5.14 | 9556 | 23 / 87 | 14 / 61 |
+| `new_enc1` (one NVENC session) | 19.84 | 50.4 | 3.93 | 7862 | 20 / 70 | 15 / 56 |
+
+The stitch thread, per frame, `baseline` → `new`: `main.stitch` 222.3 → 50.0 ms
+of wall time (180.8 → 36.6 ms of it CPU time on that thread). Its seam stages
+(wall): `st.seam_est` 75.2 → 24.1, `st.seam_dp` 108.1 → 18.0, `st.seam_warp`
+23.8 → 0.2, `st.seam_fields` 4.6 → 1.2.
+
+What run 4 settled:
+
+- **The seam repair moved to the card is 4.2 times faster end to end**, in the
+  lease, with the clean-up proven. Predictions 1 to 5 of "Not verified without
+  the V100" are now measurements.
+- **The ceiling is higher than this document said.** `ref_static`, the layout
+  that measured 28 fps in August, runs at 31.8 fps, and `new_seam_off` at 31.1:
+  production's single-pass sampler and the rocksteady levelling cost 0.7 ms a
+  frame over the August layout. At that speed NVDEC utilisation peaks at
+  100 %, each decode thread spends 25.7 of its 32.1 ms a frame inside the
+  decoder, and the stitch thread waits for frames 20.3 ms a frame.
+- **`seam_morph="corrected"` costs nothing**: 18.65 against 18.57 fps.
+- **`SEAM_DP_BLOCK_CUDA = 64` stays.** Blocks of 16 are slower on the card
+  (16.37 fps), not faster: more launches, on a host where launches are the
+  cost.
+- **Decoding to system memory is no faster** (18.43 fps) and costs 1.3 more
+  CPU cores. `decode="cuda"` stays.
+- **One NVENC session is faster than three while the stitch is the limiter**
+  (19.84 against 18.57 fps, 2,554 MiB less of the card, 2,790 MiB less host
+  memory), but one session takes 36.6 ms a frame: it would cap the pipeline at
+  27 fps. Three stay the default; two are a candidate ("Real time").
+- PyAV's fourth, idle NVENC session (item 10 of "Not verified") is real: NVML
+  saw four sessions open in every three-session variant, one in `new_enc1`.
+
+## Real time
+
+Josh, 15 November: "don't lose quality and get it to run realtime or better."
+Nothing in this section has run on the card. It is the diagnosis from run 4,
+the candidates that follow from it, and the benchmark variants that will
+measure them in one run.
+
+### The target
+
+Every `.OSV` on hand is **29.97 fps** (30000/1001): the clip the card runs,
+the sample clips, and every clip the five test windows come from. Real time
+is therefore **33.4 ms per frame**, steady state, on the V100, at production
+settings (`rocksteady_horizon`, 7680×3840, 10-bit, `single_pass`,
+`hevc_nvenc`), inside the 12,000 MiB lease. The harness now reads the clip's
+rate and reports every variant against it. A clip recorded at a higher rate
+at the same lens resolution would be beyond this card's decoder whatever the
+stitch did (below).
+
+### What the pipeline waits on
+
+Per frame, per thread, from run 4's tables (`wall` − `cpu` is time blocked):
+
+| thread | `new` (53.8 ms a frame) | `new_seam_off` (32.1 ms a frame) |
+|---|---|---|
+| decode × 2 | 20.8 ms each in the decoder, **29.2 ms each waiting for the stitch** | **25.7 ms each in the decoder**, 3.1 cloning, 0.05 waiting |
+| stitch | **50.0 ms stitching, 36.6 of it CPU time**; waiting for frames 0.02 | 7.4 ms stitching, **20.3 waiting for frames** |
+| frame builder | 19.4 waiting for the download, 9.8 copying, 20.4 idle | 11.1 waiting for the download, 13.6 copying, 0.7 idle |
+| encoder × 3 | 44.2 ms a frame between them, 138.8 idle | 54.0 ms a frame between them, 47.0 idle |
+| the card (NVML) | SM busy about 47 % of the time (estimate, below) | NVDEC peaks at 100 % |
+
+Two different things set the pace:
+
+1. **With the seam repair off, the decoder.** The card has one NVDEC engine
+   and two 3840×3840 10-bit streams at 70 Mbit/s each. Both decode threads sit
+   inside the decoder for 80 % of every frame and nothing waits for anything
+   else. That is **31.1 fps (31.8 in the August layout): 4 to 6 % above real
+   time**, and it is the ceiling of this card whatever the stitch does. Whether
+   it is the engine itself or the way the converter drives it is what the
+   `probe_decode` variant measures (both streams decoded exactly as
+   `convert()` decodes them, and dropped).
+2. **With the seam repair on, one Python thread.** The stitch thread is busy
+   50.0 ms a frame and never waits for a frame. 36.6 ms of that is CPU time,
+   against 4.9 ms with the seam off: **31.7 ms a frame goes on launching the
+   seam stack's roughly 730 small kernels, about 43 µs each** on this host
+   (Ivy Bridge, eager PyTorch). The other 13.4 ms the thread is
+   blocked; on what (the interpreter lock, held in turn by the seven other
+   threads, or the driver) the profile does not say.
+
+The card is not what the frame waits for. NVML's SM utilisation averaged 20 %
+over the whole `new` process and 16 % over `new_seam_off`, set-up included.
+Taking the set-up (39 s of each) as idle, that is about 47 % and 52 % in the
+steady state, or about 25 and 17 ms of kernel time a frame: so **the seam
+stack's arithmetic is of the order of 8 ms a frame on the card, and the whole
+frame's about 25 ms, inside the 33.4 ms budget**. These three figures are
+estimates (the set-up was not idle, so they are upper bounds on the busy
+share, and "busy" is NVML's any-kernel-running, not load). Sync mode cannot
+give the figure either: there a stage's "GPU" time includes the time to launch
+it, which is why `new_sync` shows 42.8 ms for the estimator and the path. The
+harness now samples NVML against the frame counter and reports the steady
+state on its own, and `new_compile_sync` measures the fused kernels directly.
+
+So real time needs three things at once: the seam's launches off the critical
+path, the seam's kernels not slowing the decoder or the sampler they share
+the card with, and the decoder's own 4 to 6 % of headroom. The first is what
+the candidates below do. The second and third are what the card has to say.
+
+### The candidates
+
+Both are options of `convert()` and `GpuStitcher`, **off by default**; with
+them off the code path is the one run 4 measured.
+
+**`seam_threads=N`: the seam stack runs ahead, on worker threads.** The seam
+stack reads nothing but the frame's two luma planes and the stitcher's
+statics, keeps no state from frame to frame, and never waits for the card. So
+a frame's stack can be launched as soon as the frame is decoded, on one of
+`N` worker threads (`osv-seam`), while the stitch thread samples and blends
+the frame `N` places earlier and then only writes the finished band into its
+maps. Per frame it is the same kernels on the same values in the same order:
+**the output is bit-identical** to `seam_threads=0`. Tested on the CPU device,
+which is deterministic, plane for plane over consecutive frames
+(`tests/test_seam_ahead.py`), and the harness's `check_threads` proves it on
+the card. A failed conversion stops the workers with the rest (no `osv-*`
+thread may outlive a conversion; tested). Each frame in flight keeps its
+split planes on the card, so the card's peak rises with `N`: the "card peak"
+column says by how much. Expected (estimates): one worker makes the seam
+thread the limiter at about 43 ms, about 23 fps; with two or three the seam
+is off the critical path and the pipeline goes to the decoder's ceiling **if
+kernel launches scale across threads**. PyTorch releases the interpreter lock
+inside each launch but not around it, and how much of the 43 µs is which is
+not known: that is what `new_t1`, `new_t2` and `new_t3` measure. On the Mac
+the option runs end to end through `convert()` and changes nothing in speed,
+as expected there (MPS has one command queue and is bound by the GPU).
+
+**`seam_compile=True`: the estimator and the seam path as two compiled
+graphs.** `torch.compile` fuses the stack's small element-wise kernels: about
+50 launches a frame where the eager stack needs about 550. The first call of
+each is made eagerly, so the engine's lazy caches are filled before the trace
+(otherwise the trace walks into numpy and recompiles as they fill); where the
+graphs cannot be compiled or a compiled call fails, the stitcher says so
+once, records it (`seam_compile_error`, in the profile and the report) and
+runs the eager kernels from then on. **Not bit-identical:** fused kernels
+contract multiply-adds and round differently. Measured on the Mac (CPU
+device, one frame): the flow differs by at most 0.0007 px (of up to 60), the
+blend weights by at most 8·10⁻⁷; `check_compile` reports the output's
+difference on the card, code for code, beside the card's own run-to-run
+floor. It is opt-in for that reason and stays so unless the check comes back
+at the floor. Compiling costs set-up time (6 s and 12 s for the two graphs on
+the Mac; unknown on the card's host, so the harness gives a compiling variant
+600 s more on both of its limits). Expected (estimate): the seam's host cost
+falls from 31.7 ms to a few, and the frame to the ceiling without any worker
+thread, if the fused kernels are as cheap on the card as the ones they
+replace.
+
+The two combine (`new_compile_t2`).
+
+**Two NVENC sessions instead of three** (`enc_sessions=2`, an existing
+option; the default stays three). One session was faster than three in run 4
+and gave back 2.5 GB of the card, but takes 36.6 ms a frame and would cap the
+pipeline at 27 fps. Two give back about 1.3 GB (worth having if worker
+threads raise the peak) and have 67 ms of encoder time a frame at real time
+against the 44 to 54 ms a frame the three used: `new_enc2`,
+`new_seam_off_enc2` and the two combined variants say whether that holds at
+the ceiling. The encoder's settings and bitrate are the same in every case.
+
+**Nothing here touches the output's settings.** Resolution, bit depth,
+bitrate and encoder settings, and the seam repair's coverage are the same in
+every candidate. The quality rule for a candidate is: bit-identical to what
+it replaces (`seam_threads`, two sessions' frames into the same encoder
+settings), or measured (`seam_compile`, by `check_compile`).
+
+### What the next card run decides
+
+All on one commit; `tools/v100_bench.py` has 26 variants now and a run names
+the ones it wants. The 19 for this question:
+
+| variant | what it should show |
+|---|---|
+| `new`, `new_seam_off`, `new_corrected` | the same-run references (run 4: 18.6, 31.1, 18.7 fps), now with the estimator's four parts as their own stages (`st.est_photo`, `st.est_lk`, `st.est_gate`, `st.est_up`) and the steady-state NVML figures |
+| `new_sync` | card time per stage, the estimator's parts included |
+| `probe_decode` | the decoder's ceiling with nothing else on the card: if well above 31 fps, the stitch and the encoders are taking decode capacity and there is more headroom to find; if about 31, the engine is the wall |
+| `new_t1`, `new_t2`, `new_t3` | whether launches scale across threads: about 23 fps for one worker; **30 fps or more for two or three is real time with bit-identical output** |
+| `check_threads` | must be zero differences beyond the card's own floor, or the variant fails |
+| `new_compile`, `new_compile_sync` | the fused seam: fps, the compile's set-up time on this host, and its true card time per stage |
+| `check_compile` | how far the compiled band is from the eager one, code for code |
+| `new_compile_t2` | both together |
+| `new_enc2`, `new_seam_off_enc2`, `new_t2_enc2`, `new_compile_t2_enc2` | whether two sessions keep up at the ceiling, and the memory they give back |
+| `new_blur_matrix`, `check_blur` | a side question: the estimator's wide blurs as matrix products instead of cuDNN convolutions (a harness switch, not an option) |
+
+    python tools/v100_bench.py CLIP.OSV --report REPORT.md \
+        --variants new new_sync new_seam_off new_corrected probe_decode \
+                   new_t1 new_t2 new_t3 check_threads \
+                   new_compile new_compile_sync new_compile_t2 check_compile \
+                   new_enc2 new_seam_off_enc2 new_t2_enc2 new_compile_t2_enc2 \
+                   new_blur_matrix check_blur \
+        --keep-only new new_corrected
+
+`--keep-only` keeps those two converted files and removes the rest as usual:
+the same clip, frames and encoder with the legacy and the corrected morph,
+for Josh to judge the two looks in motion at production settings.
+
+Reading the result: if `new_t2` or `new_t3` is at 30 fps or more with
+`check_threads` clean and the card inside the lease, real time is reached
+with no change to any pixel, and `seam_threads` can become the default on
+CUDA. If only the compiled variants get there, the trade is
+`check_compile`'s numbers, and it is Josh's call. If nothing gets within the
+decoder's 4 to 6 %, the next step is not in the stitch: see "Next steps".
+
+### What the harness gained for this
+
+- **Probes** (`probe_decode`): a variant that is not a conversion. It decodes
+  both streams through the converter's own decode path for the same frames
+  and reports frames per second, the decode threads' stages and NVML.
+- **Checks** (`check_threads`, `check_compile`, `check_blur`): 12 frames
+  spread over the run, stitched by the default engine and by the variant's,
+  compared code for code in 10-bit (how many codes differ, the largest
+  difference, where: in the belt or outside). Each frame is also stitched a
+  second time by the default engine, which gives the device's own run-to-run
+  floor. That floor is zero on the CPU device and **not zero on MPS** (the
+  same stitcher on the same frame twice differs by one code in about 500 of
+  88 million luma values, anywhere in the frame), so a check that must match
+  is judged against the floor, and the report prints both. What the floor is
+  on CUDA is one of the things the run will say.
+- **Steady state**: every NVML sample is stamped with the frame counter, and
+  the report has a second table for the measured frames only (utilisation,
+  memory), beside the whole-process one.
+- **The estimator's parts** as stages when the profile is on, so the next
+  table says which part of `st.seam_est` the time is in.
+- `--keep-only` (above); the clip's frame rate in the report, and every
+  variant's fps against it.
+
+### Tried, and not the way
+
+- **Smaller seam-path blocks** (`dp_block=16`): slower on the card (16.4
+  against 18.6 fps). Fewer, larger launches are what this host wants.
+- **Decoding to system memory** (`new_p010`): no faster, 1.3 more cores.
+- **One NVENC session**: faster while the stitch is the limiter, a 27 fps cap
+  once it is not.
+- **Predicting the card from the Mac.** The M3 calibration was out by a
+  factor of three on the full-frame kernels and by a factor of two the other
+  way on the launches ("Predicted V100 speed"). MPS is also bound by the GPU
+  where the V100 is bound by the host, so neither candidate shows any gain on
+  the Mac (`seam_threads=2`: 90 frames through `convert()`, same speed) and
+  none was expected. The Mac proves correctness here, not speed.
+- **Comparing MPS outputs for exact equality.** They are not exactly
+  repeatable (above); the first local run of `check_threads` "failed" on
+  880 codes that the default engine also changes against itself. Hence the
+  floor.
+
 ## Tests
 
-`python -m unittest discover -s tests`: 186 tests, 4 skipped (one CUDA only,
-three that need `nvidia-ml-py`, which the Mac's environment doesn't have), on
-torch-CPU and MPS. New: `tests/test_profile.py` (22, with the late CUDA events
+`python -m unittest discover -s tests`: 227 tests, 5 skipped (one CUDA only,
+three that need `nvidia-ml-py`, which the Mac's environment doesn't have, and
+the compiled-seam comparison, which takes a C++ compiler and half a minute and
+runs with `OSV_TEST_COMPILE=1`), on torch-CPU and MPS. New: `tests/test_profile.py` (22, with the late CUDA events
 of run 2), `tests/test_pipeline_failure.py` (22: every thread layout of the
 encode side run on real libav encoders and failed at each stage, the decode
 threads, the undo order of a failed `convert()`), `tests/test_seam_gpu.py`
 (13: blur, photometric offsets against numpy, seam-path optimality at block
 sizes 2, 16 and 64, gate and path against the CPU code, flow recovery), `tests/test_seam_engine.py`
 (13: options, seam-off bit-identity, band restore, application against the CPU
-path, morph direction, rotation invariance), `tests/test_v100_bench.py` (63:
+path, morph direction, rotation invariance), `tests/test_v100_bench.py` (74:
 the harness's own functions against the real package, real PyAV frames and a
 real hardware encoder session, real child processes, among them children that
-hang and a benchmark that is stopped and killed while one does, and
-`nvidia-ml-py`'s names and types when it is importable).
+hang and a benchmark that is stopped and killed while one does,
+`nvidia-ml-py`'s names and types when it is importable, and now the checks
+with their floor, the steady-state figures, the clip's rate and `--keep-only`),
+`tests/test_seam_ahead.py` (15: `seam_threads` bit-identical to the in-line
+stitch on the deterministic CPU device, in-line and ahead frames mixed, a
+worker's error reaching the stitch thread, the threads ending; the look-ahead's
+order and its tail; `seam_compile` off by default, falling back for good where
+it cannot compile or a compiled call fails, and matching eager to rounding;
+the estimator timed in parts being the same computation) and
+`tests/test_seam_motion.py` (15: the motion tool's belt, flicker, tone match,
+SSIM, summaries, report and panel, on synthetic frames).
 
 ## Reproducing
 
@@ -531,17 +1010,24 @@ All from the repository root, with the project's virtual environment.
     python tools/ab_compare.py --set perf --out ab_out/perf_ab
     open ab_out/perf_ab/index.html
 
+    # the seam in motion: 60 frames a window, five variants, the measures and
+    # one side-by-side panel video a window (about 25 minutes on the M3)
+    python tools/seam_motion.py --out ab_out/seam_motion
+    open ab_out/seam_motion/report.md ab_out/seam_motion/panel_worst_f230.mp4
+
     # on the V100 (inside the converter's image, holding the GPU lease)
     python tools/v100_bench.py /path/to/CLIP.OSV --report /path/to/v100_report.md
-    # every variant, diagnostics included (about twice as long; about half an hour
-    # if every variant hung at its first frames, as five did in run 2):
+    # every variant, all 26 (about three quarters of an hour of card time; run 4
+    # took 90 s a variant). A run that wants an answer names its variants: the
+    # list for the real-time question is under "What the next card run decides".
     python tools/v100_bench.py /path/to/CLIP.OSV --report /path/to/v100_report.md --all
     # which source a copy of the harness is (the report prints the same digest)
     python tools/v100_bench.py --code-id
 
 `v100_bench.py` runs 450 frames per variant, each variant in its own process,
 and writes its converted files to a new temporary folder (or `--out-dir`),
-removing each one when its variant ends unless `--keep` is given.
+removing each one when its variant ends unless `--keep` is given, or the
+variant is named in `--keep-only`.
 
 Before the first variant it makes every preflight check and, if any fail,
 stops with all of them named in one message: the clip, NVML and the card index,
@@ -583,53 +1069,62 @@ What a run leaves behind, whatever happens to it:
 
 ## Not verified without the V100
 
-1. **None of the new code has run on CUDA.** It is device-agnostic torch and
-   passes on torch-CPU and MPS, but sm_70 kernels, cu126 and the compiled
-   kernels' interaction with the new path are untested.
-2. Every V100 timing and the fps prediction.
-3. Peak card memory against the 12,000 MiB lease.
-4. `SEAM_DP_BLOCK_CUDA = 64` is an assumption; the `new_dp16` variant tests it.
-5. Whether anything in the frame still synchronises the stream on CUDA.
-6. The parts of the harness that need the card. Off it, all ten variants
-   were converted for real through the harness's own functions (40 frames
-   each, VideoToolbox in place of NVDEC and NVENC), the whole run was made
-   with only the three card checks let through, and the preflight's frame and
-   encoder session were run with a real hardware encoder. What has not run:
-   the NVDEC probes succeeding, `torch.cuda`'s description of the card and the
-   kernel check on it, the `hevc_nvenc` session at 8K, NVML's answers inside
-   the container (whether the encoder and decoder counters are readable
-   there), `new_p010` through `hevc_cuvid`, and the block size `new_dp16`
-   replaces (64 only on CUDA).
-7. Seam stability in motion, for either engine.
-8. **The fixes for run 2, on the card itself.** Off the card: the late-event
-   fault is reproduced with a stand-in `torch.cuda` and fixed; the clean-up
-   was run for real on MPS (one thread layout) and, for the two layouts only
-   CUDA uses (frame builder plus one encoder; builder, three sessions and a
-   muxer), on real libav software encoders with stand-in frames. Not run: real
-   `torch.cuda.Event`s under load (`query()` is taken at its documented
-   word); NVDEC and NVENC sessions being released by a failed conversion
-   (`new_fault` reports it); a second conversion after a failure on CUDA; the
-   stack dump and `/proc` inside the container.
-9. **Where the children of run 2 actually stuck** after the exception. If
-   anything hangs again, its log will say.
-10. In the three-session layout PyAV opens the output stream's own encoder at
-    the first packet, beside the three the converter opens: a fourth NVENC
-    session that encodes nothing. It was there at `ee1e170` and is unchanged;
-    `new_fault` and every other variant now report the most sessions NVML saw
-    open, which will confirm or refute it.
+**Settled by runs 3 and 4** (the list this section used to be): the device
+seam engine on CUDA, sm_70 and cu126; every timing, with the prediction wrong
+in both directions ("Predicted V100 speed"); the peak, 10,416 MiB; the seam
+path's block size (64 stays); that nothing in the frame synchronises the
+stream (`st.level_grid` 0.63 ms of wall for 0.53 of CPU); the harness's own
+card paths, `new_p010` and `new_dp16` included; the fixes for run 2, with
+`new_fault` showing a failed conversion give back its threads and NVENC
+sessions and the next one run in the same process; and PyAV's fourth, idle
+NVENC session, which is real. Seam stability in motion has been measured on
+the Mac ("In motion"). Where the children of run 2 stuck after their
+exception was never found, and nothing has hung since.
+
+**Still open, all of it in "Real time":**
+
+1. **`seam_threads` on CUDA**: whether kernel launches scale across Python
+   threads on this host (the whole case for it), the card's peak with frames
+   in flight, and bit-identity on the card (`check_threads`). Off the card it
+   is proven bit-identical on the CPU device and runs end to end on MPS.
+2. **`seam_compile` on CUDA**: that the two graphs compile for sm_70 under
+   cu126 on this host at all (the level grid's compiled kernel does, so the
+   toolchain is there), how long that takes, what the fused kernels cost on
+   the card, and how far their output is from the eager engine's
+   (`check_compile`). Off the card: compiled and compared on the CPU device
+   only.
+3. **Whether the card's outputs repeat exactly** from run to run. MPS's do
+   not. If CUDA's do not either, "bit-identical" for `seam_threads` means
+   "within the same floor as two runs of the default engine", and the check
+   reports it that way.
+4. **The decoder's ceiling by itself** (`probe_decode`), and with it whether
+   4 to 6 % is all the headroom there is.
+5. **Two NVENC sessions at the ceiling.**
+6. The harness's probe and check paths on the card. Off it they were run for
+   real on a local clip (MPS, VideoToolbox), and through the whole harness
+   with stand-ins in the tests.
+7. Every expected figure in "Real time". They are estimates from run 4's
+   tables, not measurements.
 
 ## Next steps, in order of expected gain
 
-1. Run the harness; read `new_sync` against `baseline_sync`. Everything below
-   depends on which stage the card actually spends its time in.
-2. **The sampler** (predicted three quarters of the new frame). Each lens is
-   sampled over the whole 8K frame although it covers half of it plus the
-   belt. Sampling each lens only where its weight is non-zero would remove
-   about 40 % of `st.sample` and most of `st.blend` outside the belt. It needs
-   tiles or a compacted pixel list that follows the per-frame rotation.
-3. Fuse blend and pack into one compiled kernel (three full-frame passes
-   become one).
-4. If the host's launches turn out to be the limiter: compile the estimator
-   and the seam path, or cut their kernel count.
-5. Past about 28 fps nothing helps but a second decode engine: the T10, or
-   decoding the two lenses on two cards.
+1. **Run the 19 variants** of "What the next card run decides", keeping the
+   `new` and `new_corrected` files for Josh. Everything below depends on it.
+2. If `new_t2` or `new_t3` reaches 30 fps with `check_threads` clean:
+   `seam_threads` becomes the default on CUDA (same pixels, so no look to
+   judge), and offcuts' pin can move once Josh has chosen the morph.
+3. If launches do not scale across threads and the compiled seam is not
+   acceptable or not fast enough: cut the launch count in the eager code.
+   The next table's `st.est_*` stages say which part of the estimator to
+   start with; the Lucas-Kanade iterations and the path's block loop are
+   where most of the 550 launches are.
+4. **More headroom than the decoder's 4 to 6 % needs decode capacity, not
+   stitch work.** The card has one NVDEC engine for two 3840×3840 streams.
+   The options are a second engine (the T10 when it is in, or one lens
+   decoded on another card and copied across), which is a hardware and
+   lease question for Josh, not something this branch can do. If
+   `probe_decode` comes back well above 31 fps the picture changes: then the
+   decoder is being slowed by what shares the card with it, and that can be
+   worked on.
+5. The sampler (17 ms of card time a frame) and fusing blend and pack matter
+   only if the card itself becomes the limiter, which run 4 says it is not.
