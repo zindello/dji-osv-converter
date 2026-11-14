@@ -186,6 +186,10 @@ class SeamGpu:
         self._dp_diag = None
         #: columns per block of the dynamic programme (constants.SEAM_DP_BLOCK*)
         self.dp_block = SEAM_DP_BLOCK_CUDA if dev.type == "cuda" else SEAM_DP_BLOCK
+        #: longest axis blurred with a precomputed matrix; longer ones take
+        #: the reflect-pad + convolution path (a diagnostic switch: the two
+        #: agree to rounding, not bit for bit)
+        self.blur_matrix_max = _BLUR_MATRIX_MAX
 
     # ---- Gaussian blurs with OpenCV's conventions --------------------------
 
@@ -214,7 +218,7 @@ class SeamGpu:
         """
         h, w = x.shape[-2], x.shape[-1]
         if sx > 0 and w > 1:
-            if w <= _BLUR_MATRIX_MAX:
+            if w <= self.blur_matrix_max:
                 x = x @ self._bm(w, sx)[1]
             else:
                 k = self._kern(sx)
@@ -223,7 +227,7 @@ class SeamGpu:
                 xp = F.pad(x.reshape(-1, 1, h, w), (r, r, 0, 0), mode="reflect")
                 x = F.conv2d(xp, k.view(1, 1, 1, -1)).reshape(shp)
         if sy > 0 and h > 1:
-            if h <= _BLUR_MATRIX_MAX:
+            if h <= self.blur_matrix_max:
                 x = self._bm(h, sy)[0] @ x
             else:
                 k = self._kern(sy)
@@ -377,7 +381,10 @@ class SeamGpu:
 
         Returns (2,2,sh,sw): [0] = a->b, [1] = b->a, small-res px.
         """
-        fl = self.lk_flow(ga, gb)
+        return self._flow_gate(self.lk_flow(ga, gb))
+
+    def _flow_gate(self, fl):
+        """Forward-backward gate and band smoothing of ``lk_flow``'s flows."""
         f01, f10 = fl[:1], fl[1:]
         grid = self._fb_base + f01.permute(0, 2, 3, 1) * self._fb_norm
         back = F.grid_sample(f10, grid, mode="bilinear", align_corners=True,
@@ -390,7 +397,7 @@ class SeamGpu:
 
     # ---- the per-frame estimate ---------------------------------------------
 
-    def estimate(self, Ya, Yb, auto: bool) -> dict:
+    def estimate(self, Ya, Yb, auto: bool, stage=None) -> dict:
         """Photometric offsets and morph flows from the two band warps.
 
         ``Ya``/``Yb``: (1,1,bh,W) band rows of each lens in rig space.
@@ -402,7 +409,27 @@ class SeamGpu:
         - ``flow`` (2,2,bh,W): morph offsets a->b and b->a in full-res px,
           clamped, zeroed when ``auto`` finds no parallax;
         - ``engaged``, ``photo``: 0/1 scalars; ``pre``: the band mismatch.
+
+        ``stage`` (a profile's ``stage`` method) times the four parts as
+        ``st.est_photo``, ``st.est_lk``, ``st.est_gate`` and ``st.est_up``.
         """
+        if stage is None:
+            lut, sp, photo, pre, engaged, ga, gb = self._est_photo(Ya, Yb, auto)
+            fl = self._est_up(self.flow_small(ga, gb), engaged)
+        else:
+            # the same calls, each closed as its own GPU-timeline stage
+            with stage("st.est_photo", gpu=True):
+                lut, sp, photo, pre, engaged, ga, gb = self._est_photo(Ya, Yb, auto)
+            with stage("st.est_lk", gpu=True):
+                lk = self.lk_flow(ga, gb)
+            with stage("st.est_gate", gpu=True):
+                fs = self._flow_gate(lk)
+            with stage("st.est_up", gpu=True):
+                fl = self._est_up(fs, engaged)
+        return {"lut": lut, "sp": sp, "flow": fl, "engaged": engaged, "photo": photo,
+                "pre": pre}
+
+    def _est_photo(self, Ya, Yb, auto: bool):
         an, bn = F.avg_pool2d(Ya, (1, 4)), F.avg_pool2d(Yb, (1, 4))
         pre = (F.avg_pool2d((Ya - Yb).abs(), (1, 4)) * self.innerf).sum() / self.inner_n
         lut, sp = self.luma_offsets(an, bn)
@@ -422,11 +449,12 @@ class SeamGpu:
         k = self._gk
         ga = (F.avg_pool2d(cA, (k, 1)) * 0.25).clamp(0.0, 255.0)
         gb = (F.avg_pool2d(cB, (k, 1)) * 0.25).clamp(0.0, 255.0)
-        fs = self.flow_small(ga, gb) * engaged                            # (2,2,sh,sw)
+        return lut, sp, photo, pre, engaged, ga, gb
+
+    def _est_up(self, fs, engaged):
+        fs = fs * engaged                                                 # (2,2,sh,sw)
         fl = F.interpolate(fs, size=(self.bh, self.W), mode="bilinear", align_corners=False)
-        fl = (fl * self._flow_scale).clamp(-SEAM_FLOW_MAX_SHIFT_PX, SEAM_FLOW_MAX_SHIFT_PX)
-        return {"lut": lut, "sp": sp, "flow": fl, "engaged": engaged, "photo": photo,
-                "pre": pre}
+        return (fl * self._flow_scale).clamp(-SEAM_FLOW_MAX_SHIFT_PX, SEAM_FLOW_MAX_SHIFT_PX)
 
     # ---- dynamic seam ---------------------------------------------------------
 
