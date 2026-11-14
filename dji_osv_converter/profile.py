@@ -43,6 +43,16 @@ everything downstream idles.
 The first frames of a conversion (warm-up: kernel compilation, pool
 allocation, encoder start) are excluded from the per-frame figures; see
 ``constants.PROFILE_WARMUP_FRAMES``.
+
+**The profile never takes a conversion down.** Nothing here raises into the
+pipeline and nothing here waits on the device before :meth:`Profile.finish`:
+a CUDA event is read only once ``query()`` says the device has passed it
+(``elapsed_time`` raises for one it has not), and a frame's GPU segments are
+simply filed under warm-up or not when they resolve, however late that is.
+If a profile call fails anyway, the failure is logged, listed under
+``"faults"`` in the report, and - if it was the GPU timeline - the ``gpu``
+figures are dropped rather than reported half-measured; the host timings and
+the conversion carry on.
 """
 
 from __future__ import annotations
@@ -110,32 +120,44 @@ class _Stage:
 
     def __exit__(self, *a):
         p = self.p
-        if self.gpu:
-            p._gpu_mark(self.name, self.t0)
-        t1, c1 = _perf(), _tcpu()
-        acc = p._acc
-        e = acc.get(self.name)
-        if e is None:
-            with p._lock:
-                e = acc.setdefault(self.name, [0.0, 0.0, 0])
-        # list item updates are not atomic across threads; stages shared by
-        # several threads (decode, encode sessions) take the lock
-        if self.name in p._shared:
-            with p._lock:
+        try:
+            if self.gpu:
+                p._gpu_mark(self.name, self.t0)
+            t1, c1 = _perf(), _tcpu()
+            acc = p._acc
+            e = acc.get(self.name)
+            if e is None:
+                with p._lock:
+                    e = acc.setdefault(self.name, [0.0, 0.0, 0])
+            # list item updates are not atomic across threads; stages shared
+            # by several threads (decode, encode sessions) take the lock
+            if self.name in p._shared:
+                with p._lock:
+                    e[0] += t1 - self.t0
+                    e[1] += c1 - self.c0
+                    e[2] += 1
+            else:
                 e[0] += t1 - self.t0
                 e[1] += c1 - self.c0
                 e[2] += 1
-        else:
-            e[0] += t1 - self.t0
-            e[1] += c1 - self.c0
-            e[2] += 1
-        return False
+        except Exception as e:                   # noqa: BLE001 - never into the pipeline
+            p._fault(f"stage {self.name}", e)
+        return False                             # the block's own exception propagates
 
 
 class Profile:
     """Stage accumulators for one conversion (see the module docstring)."""
 
     enabled = True
+
+    #: Closed frames whose events the device has not passed yet. The host
+    #: cannot run further ahead of the device than the pipeline's queues and
+    #: pinned slots allow (about ten frames); past this the events are not
+    #: completing at all, and the timeline is switched off instead of
+    #: holding ever more of them.
+    MAX_PENDING_FRAMES = 120
+    #: Faults kept for the report (the first ones; the rest only logged).
+    MAX_FAULTS = 8
 
     def __init__(self, mode: str = "events", device=None, warmup: int | None = None):
         from .constants import PROFILE_WARMUP_FRAMES
@@ -146,7 +168,9 @@ class Profile:
         self.warmup = PROFILE_WARMUP_FRAMES if warmup is None else int(warmup)
         self._lock = threading.Lock()
         self._acc: dict[str, list] = {}        # name -> [wall_s, cpu_s, calls]
-        self._gacc: dict[str, float] = {}      # name -> gpu seconds
+        self._gacc: dict[str, float] = {}      # name -> gpu seconds after warm-up
+        self._gwarm: dict[str, float] = {}     # name -> gpu seconds of warm-up frames
+        self._faults: list[str] = []
         self._shared: set[str] = set()
         self._notes: dict = {}
         self._frames = 0
@@ -161,10 +185,10 @@ class Profile:
         # GPU timeline
         self._dev = None
         self._torch = None
+        self._gpu_off = False                  # the GPU timeline faulted
         self._gpu_frame: list = []             # [(name, event)] of the open frame
         self._gpu_prev = None                  # previous boundary (event | time)
-        self._gpu_pending: deque = deque()     # closed frames awaiting resolution
-        self._gpu_snap = None
+        self._gpu_pending: deque = deque()     # (frame index, marks) awaiting the device
         self.set_device(device)
 
     # -- configuration ----------------------------------------------------
@@ -175,6 +199,31 @@ class Profile:
         if device is not None:
             import torch
             self._torch = torch
+
+    # -- faults -----------------------------------------------------------
+
+    def _fault(self, where: str, e: BaseException) -> None:
+        """Record a failure of the profile itself; never raises."""
+        try:
+            msg = f"{where}: {type(e).__name__}: {e}"
+            with self._lock:
+                known = msg in self._faults
+                if not known and len(self._faults) < self.MAX_FAULTS:
+                    self._faults.append(msg)
+            if not known:
+                logger.warning("profile fault (the conversion carries on): %s", msg)
+        except Exception:                        # noqa: BLE001
+            pass
+
+    def _gpu_fault(self, where: str, e: BaseException) -> None:
+        """Switch the GPU timeline off: half of one is not worth reporting."""
+        self._gpu_off = True
+        self._gpu_frame = []
+        self._gpu_prev = None
+        self._gpu_pending.clear()
+        self._gacc.clear()
+        self._gwarm.clear()
+        self._fault(f"GPU timeline switched off at {where}", e)
 
     def share(self, *names: str) -> None:
         """Declare stages that several threads record into (locked updates)."""
@@ -219,68 +268,110 @@ class Profile:
         """Open a frame on the stitch thread's GPU timeline."""
         if self._t_first is None:
             self._t_first = _perf()
-        if self._dev is None:
+        if self._dev is None or self._gpu_off:
             return
-        if self.mode == "sync":
-            self._sync()
-            self._gpu_prev = _perf()
-        elif self._dev.type == "cuda":
-            self._gpu_prev = self._event()
-            self._gpu_frame = [("", self._gpu_prev)]
+        try:
+            if self.mode == "sync":
+                self._sync()
+                self._gpu_prev = _perf()
+            elif self._dev.type == "cuda":
+                self._gpu_prev = self._event()
+                self._gpu_frame = [("", self._gpu_prev)]
+        except Exception as e:                   # noqa: BLE001
+            self._gpu_fault("frame_begin", e)
+
+    def _gpu_add(self, name: str, seconds: float, frame: int) -> None:
+        acc = self._gwarm if frame < self.warmup else self._gacc
+        acc[name] = acc.get(name, 0.0) + seconds
 
     def _gpu_mark(self, name: str, t0: float) -> None:
-        if self._dev is None or self._gpu_prev is None:
+        if self._dev is None or self._gpu_prev is None or self._gpu_off:
             return
-        if self.mode == "sync":
-            self._sync()
-            t = _perf()
-            # the segment starts at the stage's own entry: host work between
-            # two GPU stages is not GPU time
-            self._gacc[name] = self._gacc.get(name, 0.0) + (t - max(t0, self._gpu_prev))
-            self._gpu_prev = t
-        elif self._dev.type == "cuda":
-            self._gpu_frame.append((name, self._event()))
+        try:
+            if self.mode == "sync":
+                self._sync()
+                t = _perf()
+                # the segment starts at the stage's own entry: host work
+                # between two GPU stages is not GPU time
+                self._gpu_add(name, t - max(t0, self._gpu_prev), self._frames)
+                self._gpu_prev = t
+            elif self._dev.type == "cuda":
+                self._gpu_frame.append((name, self._event()))
+        except Exception as e:                   # noqa: BLE001
+            self._gpu_fault(f"stage {name}", e)
 
     def frame_end(self) -> None:
-        """Close the frame: count it and resolve finished GPU segments."""
-        if self._gpu_frame:
-            self._gpu_pending.append(self._gpu_frame)
-            self._gpu_frame = []
-            self._resolve(final=False)
-        self._frames += 1
-        if self._frames == self.warmup:
-            self._resolve(final=True)
-            with self._lock:
-                self._snap = {k: list(v) for k, v in self._acc.items()}
-            self._gpu_snap = dict(self._gacc)
-            self._t_warm = _perf()
-            self._c_warm = time.process_time()
+        """Close the frame: count it and resolve the GPU segments the device
+        has finished. Never waits on the device and never raises."""
+        try:
+            frame = self._frames
+            self._frames = frame + 1
+            if self._frames == self.warmup:
+                # host accumulators only: the GPU segments of the warm-up
+                # frames are told apart by frame index when they resolve,
+                # which may be several frames from now
+                with self._lock:
+                    self._snap = {k: list(v) for k, v in self._acc.items()}
+                self._t_warm = _perf()
+                self._c_warm = time.process_time()
+        except Exception as e:                   # noqa: BLE001
+            self._fault("frame_end", e)
+            return
+        if self._gpu_frame and not self._gpu_off:
+            try:
+                self._gpu_pending.append((frame, self._gpu_frame))
+                self._gpu_frame = []
+                self._resolve(final=False)
+                if len(self._gpu_pending) > self.MAX_PENDING_FRAMES:
+                    raise RuntimeError(
+                        f"the device is more than {self.MAX_PENDING_FRAMES} frames behind "
+                        "its timing events: they are not completing")
+            except Exception as e:               # noqa: BLE001
+                self._gpu_fault("frame_end", e)
 
     def _resolve(self, final: bool) -> None:
+        """Turn the pending frames' events into stage times, oldest first.
+
+        ``final=False`` takes only frames the device has passed (every event
+        of the frame answers ``query()``): ``elapsed_time`` raises for an
+        event that is not complete, it does not wait. ``final=True`` is for
+        :meth:`finish`, after the device has been synchronised.
+        """
         pend = self._gpu_pending
         while pend:
-            marks = pend[0]
-            if not final and not marks[-1][1].query():
+            frame, marks = pend[0]
+            if not final and not all(ev.query() for _, ev in reversed(marks)):
                 break
-            pend.popleft()
             prev = marks[0][1]
+            times = []
             for name, ev in marks[1:]:
-                self._gacc[name] = self._gacc.get(name, 0.0) + prev.elapsed_time(ev) * 1e-3
+                times.append((name, prev.elapsed_time(ev) * 1e-3))
                 prev = ev
+            pend.popleft()
+            for name, seconds in times:
+                self._gpu_add(name, seconds, frame)
 
     # -- reporting --------------------------------------------------------
 
     def finish(self) -> dict:
-        """Close the profile and return the report dictionary."""
-        if self._dev is not None and self.mode == "events" and self._dev.type == "cuda":
-            self._torch.cuda.synchronize()
-        self._resolve(final=True)
+        """Close the profile and return the report dictionary.
+
+        The one place the device is waited on (events mode on CUDA), so the
+        last frames' events can be read. ``"faults"`` appears in the report
+        only if a profile call failed during the run.
+        """
+        if (self._dev is not None and not self._gpu_off and self.mode == "events"
+                and self._dev.type == "cuda"):
+            try:
+                self._torch.cuda.synchronize()
+                self._resolve(final=True)
+            except Exception as e:               # noqa: BLE001
+                self._gpu_fault("finish", e)
         self._t_end = _perf()
         self._c_end = time.process_time()
         n = self._frames
         warm = self.warmup if (self._snap is not None and n > self.warmup) else 0
         snap = self._snap if warm else {}
-        gsnap = self._gpu_snap if warm else {}
         m = max(n - warm, 1)
         t0 = self._t_warm if warm else (self._t_first or self._t_start)
         c0 = self._c_warm if warm else self._c_start
@@ -292,8 +383,11 @@ class Profile:
             st = {"wall": round((w - w0) / m * 1e3, 3),
                   "cpu": round((c - c0_) / m * 1e3, 3),
                   "calls": round((k - k0) / m, 2)}
-            if name in self._gacc:
-                st["gpu"] = round((self._gacc[name] - gsnap.get(name, 0.0)) / m * 1e3, 3)
+            if name in self._gacc or name in self._gwarm:
+                g = self._gacc.get(name, 0.0)
+                if not warm:                     # a short run is reported whole
+                    g += self._gwarm.get(name, 0.0)
+                st["gpu"] = round(g / m * 1e3, 3)
             stages[name] = st
         rep = {
             "frames": n,
@@ -307,6 +401,8 @@ class Profile:
             "config": dict(self._notes),
             "stages": stages,
         }
+        if self._faults:
+            rep["faults"] = list(self._faults)
         return rep
 
 

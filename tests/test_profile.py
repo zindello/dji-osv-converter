@@ -153,6 +153,214 @@ class TestProfile(unittest.TestCase):
         self.assertFalse(P.active().enabled)
 
 
+class _FakeCuda:
+    """torch.cuda's events, as far as the profile uses them, on a device that
+    runs behind the host.
+
+    Each recorded event takes its place on one stream; it is complete only
+    once the device has reached it (``reach``, ``synchronize``). As on the
+    real thing, ``elapsed_time`` between events that are not both complete
+    RAISES (cudaErrorNotReady) - it does not wait.
+    """
+
+    STEP_MS = 2.0                      # device time between consecutive events
+
+    def __init__(self):
+        self.recorded = 0              # events recorded so far
+        self.reached = 0               # events the device has completed
+        self.synchronised = 0
+        self.broken = None             # an exception every call raises
+        fake = self
+
+        class Event:
+            def __init__(self, enable_timing=False):
+                if fake.broken:
+                    raise fake.broken
+                self.seq = None
+
+            def record(self):
+                if fake.broken:
+                    raise fake.broken
+                fake.recorded += 1
+                self.seq = fake.recorded
+
+            def query(self):
+                if fake.broken:
+                    raise fake.broken
+                return self.seq <= fake.reached
+
+            def elapsed_time(self, end):
+                if fake.broken:
+                    raise fake.broken
+                if not (self.query() and end.query()):
+                    raise RuntimeError("CUDA error: device not ready")
+                return (end.seq - self.seq) * fake.STEP_MS
+
+        self.Event = Event
+
+    def synchronize(self):
+        if self.broken:
+            raise self.broken
+        self.synchronised += 1
+        self.reached = self.recorded
+
+    def reach(self, behind: int):
+        """Let the device catch up to ``behind`` events short of the host."""
+        self.reached = max(self.reached, self.recorded - behind)
+
+
+def _cuda_profile(warmup: int, **kw):
+    """An events-mode profile on a fake CUDA device."""
+    import types
+    p = P.Profile(mode="events", warmup=warmup, **kw)
+    cuda = _FakeCuda()
+    p._dev = types.SimpleNamespace(type="cuda")
+    p._torch = types.SimpleNamespace(cuda=cuda)
+    return p, cuda
+
+
+def _frames(p, cuda, n, behind, stages=("st.a", "st.b")):
+    for _ in range(n):
+        p.frame_begin()
+        for name in stages:
+            with p.stage(name, gpu=True):
+                pass
+        p.frame_end()
+        if behind is not None:
+            cuda.reach(behind)
+
+
+class TestCudaEvents(unittest.TestCase):
+    """The events timeline against a device that is behind the host, which
+    is what a pipelined conversion on CUDA always is. (The first run on the
+    V100 died at the warm-up frame: the profile read events the card had not
+    reached, and ``elapsed_time`` raises for those.)"""
+
+    def test_warmup_with_the_device_behind_does_not_raise(self):
+        p, cuda = _cuda_profile(warmup=30)
+        _frames(p, cuda, 40, behind=7)           # two frames and a bit behind
+        rep = p.finish()
+        self.assertNotIn("faults", rep)
+        self.assertEqual(rep["warmup_frames"], 30)
+        # every stage is one event after the one before it
+        self.assertEqual(rep["stages"]["st.a"]["gpu"], cuda.STEP_MS)
+        self.assertEqual(rep["stages"]["st.b"]["gpu"], cuda.STEP_MS)
+
+    def test_no_sync_is_added_before_the_end(self):
+        p, cuda = _cuda_profile(warmup=30)
+        _frames(p, cuda, 40, behind=7)
+        self.assertEqual(cuda.synchronised, 0)
+        p.finish()
+        self.assertEqual(cuda.synchronised, 1)
+
+    def test_a_device_that_never_catches_up_is_resolved_at_the_end(self):
+        p, cuda = _cuda_profile(warmup=30)
+        _frames(p, cuda, 40, behind=None)        # nothing completes until finish()
+        rep = p.finish()
+        self.assertNotIn("faults", rep)
+        self.assertEqual(rep["stages"]["st.a"]["gpu"], cuda.STEP_MS)
+
+    def test_warmup_frames_are_left_out_of_the_gpu_figures(self):
+        p, cuda = _cuda_profile(warmup=4)
+        _frames(p, cuda, 4, behind=5, stages=("st.a", "st.warm"))
+        _frames(p, cuda, 6, behind=5, stages=("st.a",))
+        st = p.finish()["stages"]
+        self.assertEqual(st["st.warm"]["gpu"], 0.0)
+        self.assertEqual(st["st.a"]["gpu"], cuda.STEP_MS)
+
+    def test_a_run_no_longer_than_the_warmup_reports_all_of_it(self):
+        p, cuda = _cuda_profile(warmup=30)
+        _frames(p, cuda, 5, behind=7)
+        rep = p.finish()
+        self.assertEqual(rep["warmup_frames"], 0)
+        self.assertEqual(rep["stages"]["st.a"]["gpu"], cuda.STEP_MS)
+
+    def test_a_failing_event_never_reaches_the_conversion(self):
+        for when in ("begin", "mark", "end", "finish"):
+            with self.subTest(when=when):
+                p, cuda = _cuda_profile(warmup=2)
+                _frames(p, cuda, 3, behind=7)
+                boom = RuntimeError("CUDA error: an illegal memory access was encountered")
+                with self.assertLogs("dji_osv_converter.profile", level=logging.WARNING):
+                    if when == "begin":
+                        cuda.broken = boom
+                        _frames(p, cuda, 3, behind=7)
+                    elif when == "mark":
+                        p.frame_begin()
+                        cuda.broken = boom
+                        with p.stage("st.a", gpu=True):
+                            pass
+                        p.frame_end()
+                    elif when == "end":
+                        p.frame_begin()
+                        with p.stage("st.a", gpu=True):
+                            pass
+                        cuda.broken = boom
+                        p.frame_end()
+                    else:
+                        cuda.broken = boom
+                    _frames(p, cuda, 2, behind=7)        # the conversion carries on
+                    rep = p.finish()
+                self.assertEqual(rep["frames"], {"begin": 8, "mark": 6, "end": 6, "finish": 5}[when])
+                self.assertEqual(len(rep["faults"]), 1)
+                self.assertIn("illegal memory access", rep["faults"][0])
+                # host timing survives; half a GPU timeline is not reported
+                self.assertIn("wall", rep["stages"]["st.a"])
+                self.assertNotIn("gpu", rep["stages"]["st.a"])
+
+    def test_events_that_never_complete_do_not_pile_up(self):
+        p, cuda = _cuda_profile(warmup=2)
+        with self.assertLogs("dji_osv_converter.profile", level=logging.WARNING):
+            _frames(p, cuda, P.Profile.MAX_PENDING_FRAMES + 20, behind=None)
+        self.assertLessEqual(len(p._gpu_pending), P.Profile.MAX_PENDING_FRAMES)
+        rep = p.finish()
+        self.assertIn("behind", rep["faults"][0])
+
+    def test_events_on_another_stream_wait_for_every_event_of_the_frame(self):
+        # the frame's last event complete, an earlier one not (it was recorded
+        # on a slower stream): the frame must wait, not raise
+        p, cuda = _cuda_profile(warmup=0)
+        p.frame_begin()
+        with p.stage("st.a", gpu=True):
+            pass
+        with p.stage("st.b", gpu=True):
+            pass
+        marks = p._gpu_frame
+        slow = marks[1][1]
+        slow.query = lambda: False
+        slow.elapsed_time = lambda end: (_ for _ in ()).throw(RuntimeError("device not ready"))
+        cuda.reach(0)
+        p.frame_end()
+        self.assertEqual(len(p._gpu_pending), 1)
+        del slow.query, slow.elapsed_time
+        rep = p.finish()
+        self.assertNotIn("faults", rep)
+
+
+class TestStageNeverRaises(unittest.TestCase):
+    def test_a_fault_in_the_accounting_is_recorded_not_raised(self):
+        p = P.Profile(warmup=0)
+
+        class Broken(dict):
+            def get(self, *a):
+                raise KeyError("the accumulator broke")
+        p._acc = Broken()
+        with self.assertLogs("dji_osv_converter.profile", level=logging.WARNING):
+            with p.stage("work"):
+                pass
+        p._acc = {}
+        p.frame_begin()
+        p.frame_end()
+        rep = p.finish()
+        self.assertIn("the accumulator broke", rep["faults"][0])
+
+    def test_an_exception_inside_a_stage_still_propagates(self):
+        p = P.Profile(warmup=0)
+        with self.assertRaises(ZeroDivisionError):
+            with p.stage("work"):
+                1 / 0
+
+
 class TestReport(unittest.TestCase):
     def test_publish_logs_two_parseable_lines(self):
         prof = {"frames": 3, "fps": 1.5, "stages": {"a": {"wall": 1.0, "cpu": 0.5, "calls": 1}}}
