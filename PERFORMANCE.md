@@ -3,12 +3,15 @@
 Branch `fable/gpu-offload`, from `ee1e170` (the commit production runs).
 Written 13–15 November 2026.
 
-**Read this first.** Nothing here has run on an NVIDIA card. Every number
-marked *measured* was measured on the development Mac (M3, 8 cores, Apple MPS,
-VideoToolbox) or is quoted from the V100 measurements already in
+**Read this first.** Almost nothing here has run on an NVIDIA card. Every
+number marked *measured* was measured on the development Mac (M3, 8 cores,
+Apple MPS, VideoToolbox) or is quoted from the V100 measurements already in
 `docs/architecture.md`. Every V100 figure for the new code is a *prediction*,
-and says so. `tools/v100_bench.py` exists to replace the predictions with
-measurements; the command is at the end.
+and says so, with one exception: two variants of the benchmark have run on the
+V100 (14 November), and their two figures are under "On the V100 so far",
+with the hang that stopped the other variants and what was done about it.
+`tools/v100_bench.py` exists to replace the predictions with measurements; the
+command is at the end.
 
 ## Summary
 
@@ -415,18 +418,97 @@ the seam (flicker of the path from frame to frame) was not measured for either
 engine, and the outputs in `ab_out/perf/` (100 frames each engine, clip
 `0017`) should be watched before this ships.
 
+## On the V100 so far
+
+The harness has been run on the card twice, by the offcuts bench Job. Neither
+run finished, and each found a fault that the Mac could not show.
+
+**Run 1** stopped in the preflight, on a PyAV call that had only ever been
+stubbed in the tests. Fixed in `98119d9`; the preflight has passed since.
+
+**Run 2** (14 November, at `3dd556c`, 450 frames a variant). The preflight
+passed: NVDEC into device memory, torch 2.14.1+cu126, an 8K 10-bit
+`hevc_nvenc` session. Then:
+
+| variant | profile mode | result |
+|---|---|---|
+| `new_sync` | sync | **13.57 fps, 73.7 ms per frame** (84 s in all) |
+| `baseline_sync` | sync | **4.32 fps, 231.6 ms per frame** (155 s in all) |
+| `baseline`, `new`, `new_seam_off`, `ref_static`, `new_dp16` | events | hung; killed at the 1800 s limit |
+
+Those two lines are the only V100 measurements of this branch, and they come
+from the Job's log: the per-stage tables were lost with the run. They are
+sync-mode figures, so the card was made to wait around every stage; the
+pipeline's own speed is not known yet. What they do show is the seam work
+leaving the stitch thread on the real card: 231.6 → 73.7 ms per frame, 3.1
+times, against a predicted 222 → about 83. The baseline's 4.32 fps in sync
+mode sits beside production's 4.5 fps, as expected of a path that already
+waited for the card five times a frame.
+
+**Why the other five hung.** Every variant that hung had the profile in
+events mode; both that ran had it in sync mode; production at `ee1e170`, with
+no profile, does not hang. The cause, in two parts:
+
+1. *The profile raised into the conversion.* In events mode on CUDA the
+   profile marks the stream with `torch.cuda.Event`s and reads them later. At
+   the end of the warm-up (frame 30) it read every pending event at once,
+   including the frame the card had not finished. `elapsed_time` on such an
+   event does not wait: it raises (`CUDA error: device not ready`). Sync mode
+   records no events, and the Mac never takes the CUDA branch, which is why
+   neither showed it. Reproduced off the card with a stand-in `torch.cuda`
+   whose events complete late (`tests/test_profile.py`, `TestCudaEvents`:
+   fails at `3dd556c` with exactly that error).
+2. *A conversion that raised cleaned nothing up.* The exception left
+   `convert()` with the decode threads, the frame builder and the three
+   encoder threads alive, blocked on their queues and holding NVDEC, the NVENC
+   sessions and their frames. The process then never exited. Where exactly it
+   stuck (the interpreter's shutdown, or a driver call under it) is **not
+   known**: the harness of that run threw the child's log away. The harness
+   now keeps it, with every thread's stack.
+
+**What was done** (commits `d0a3672` to the head of the branch):
+
+- *The profile cannot take a conversion down.* An event is read only once
+  `query()` says the card has passed it; nothing is forced at the warm-up; a
+  frame's events are settled when the whole frame is. If the card falls more
+  than 120 frames behind the profile, or anything in the profile raises, the
+  GPU timeline is switched off and the fault is recorded in the report
+  (`faults`); every entry point of the profile that the pipeline calls
+  catches its own exceptions. The conversion carries on either way.
+- *A conversion that raises gives everything back, then re-raises.*
+  `convert()` stops the decode threads, the builder, the encoder sessions and
+  the muxer (each waits on its queue in 0.25 s steps and checks an abort
+  flag), joins them (30 s at most, and says which are stuck if any are),
+  closes the source and the output, resets the cached stitcher's download
+  slots, and drops the traceback's hold on the encoder contexts and frames.
+  This matters more in the osv worker than in the harness: one process
+  converts file after file, and before this a failed file left its threads on
+  the card and its download slots taken, so the *next* file waited forever.
+- *The harness keeps its evidence*; see "Reproducing".
+
+Measured on the Mac (MPS, pipelined, 3840×1920): an exception raised at frame
+45 came out of `convert()` 0.26 s later with none of the converter's threads
+left, no PyAV container, context or frame alive even before a garbage
+collection, and the same conversion then ran to the end in the same process
+(90 frames). Throughput is unchanged by the abort checks: 6.26 and 6.89 fps
+against 6.31 and 6.83 at `3dd556c` (8K, 150 frames, two runs each).
+
 ## Tests
 
-`python -m unittest discover -s tests`: 135 tests, 4 skipped (one CUDA only,
+`python -m unittest discover -s tests`: 186 tests, 4 skipped (one CUDA only,
 three that need `nvidia-ml-py`, which the Mac's environment doesn't have), on
-torch-CPU and MPS. New: `tests/test_profile.py` (12), `tests/test_seam_gpu.py`
+torch-CPU and MPS. New: `tests/test_profile.py` (22, with the late CUDA events
+of run 2), `tests/test_pipeline_failure.py` (22: every thread layout of the
+encode side run on real libav encoders and failed at each stage, the decode
+threads, the undo order of a failed `convert()`), `tests/test_seam_gpu.py`
 (13: blur, photometric offsets against numpy, seam-path optimality at block
 sizes 2, 16 and 64, gate and path against the CPU code, flow recovery), `tests/test_seam_engine.py`
 (13: options, seam-off bit-identity, band restore, application against the CPU
-path, morph direction, rotation invariance), `tests/test_v100_bench.py` (44:
+path, morph direction, rotation invariance), `tests/test_v100_bench.py` (63:
 the harness's own functions against the real package, real PyAV frames and a
-real hardware encoder session, real child processes, and `nvidia-ml-py`'s
-names and types when it is importable).
+real hardware encoder session, real child processes, among them children that
+hang and a benchmark that is stopped and killed while one does, and
+`nvidia-ml-py`'s names and types when it is importable).
 
 ## Reproducing
 
@@ -451,7 +533,8 @@ All from the repository root, with the project's virtual environment.
 
     # on the V100 (inside the converter's image, holding the GPU lease)
     python tools/v100_bench.py /path/to/CLIP.OSV --report /path/to/v100_report.md
-    # every variant, diagnostics included (about twice as long):
+    # every variant, diagnostics included (about twice as long; about half an hour
+    # if every variant hung at its first frames, as five did in run 2):
     python tools/v100_bench.py /path/to/CLIP.OSV --report /path/to/v100_report.md --all
     # which source a copy of the harness is (the report prints the same digest)
     python tools/v100_bench.py --code-id
@@ -472,8 +555,31 @@ A variant fails if its profile shows any other device, decoder or encoder, or
 a setting other than the one the variant asked for; if a harness switch
 (`new_p010`'s decode format, `new_dp16`'s block size) was never reached by the
 conversion; if NVML gave no sample, or NVDEC or NVENC utilisation never left
-zero; or if it is still running after `--timeout` seconds (default 1800), when
-it is killed so a hang cannot hold the card.
+zero; if the conversion left one of its own threads running; or if it is
+stuck: still running after `--timeout` seconds (default 600; the two variants
+that ran on the card took 84 s and 155 s), no first frame after 300 s, or no
+progress for `--stall` seconds (default 120) after that. A stuck variant is
+killed, so a hang cannot hold the card, but not before its stacks are taken.
+
+`new_fault` (with `--all`) tests the clean-up on the card: it raises an
+exception inside a conversion at frame 45, requires `convert()` to raise it
+within 10 s with none of its threads left, then watches NVML for 2 s (and for
+2 s more after a garbage collection) for encoder sessions and memory the
+failed run still holds, and then runs the same conversion again in the same
+process. Its fps is that second conversion's.
+
+What a run leaves behind, whatever happens to it:
+
+- each child's whole log, written as it runs, in `<report name>_logs/` beside
+  the report;
+- for a stuck variant, in that log: the kernel's view of every native thread
+  (state, and the kernel function it sleeps in, where `/proc` gives it), then
+  every Python thread's stack from `faulthandler`;
+- on the benchmark's own output: the end of the log of every failed variant,
+  and one `v100_bench-result: {json}` line per variant with its whole profile;
+- the report, rewritten after every variant and marked with how far the run
+  got. Asked to stop (SIGTERM), the benchmark takes the running child's
+  stacks first and marks the report "stopped".
 
 ## Not verified without the V100
 
@@ -495,6 +601,22 @@ it is killed so a hang cannot hold the card.
    there), `new_p010` through `hevc_cuvid`, and the block size `new_dp16`
    replaces (64 only on CUDA).
 7. Seam stability in motion, for either engine.
+8. **The fixes for run 2, on the card itself.** Off the card: the late-event
+   fault is reproduced with a stand-in `torch.cuda` and fixed; the clean-up
+   was run for real on MPS (one thread layout) and, for the two layouts only
+   CUDA uses (frame builder plus one encoder; builder, three sessions and a
+   muxer), on real libav software encoders with stand-in frames. Not run: real
+   `torch.cuda.Event`s under load (`query()` is taken at its documented
+   word); NVDEC and NVENC sessions being released by a failed conversion
+   (`new_fault` reports it); a second conversion after a failure on CUDA; the
+   stack dump and `/proc` inside the container.
+9. **Where the children of run 2 actually stuck** after the exception. If
+   anything hangs again, its log will say.
+10. In the three-session layout PyAV opens the output stream's own encoder at
+    the first packet, beside the three the converter opens: a fourth NVENC
+    session that encodes nothing. It was there at `ee1e170` and is unchanged;
+    `new_fault` and every other variant now report the most sessions NVML saw
+    open, which will confirm or refute it.
 
 ## Next steps, in order of expected gain
 
