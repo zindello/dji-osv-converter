@@ -73,6 +73,9 @@
                                 <a class="variable" href="#SeamGpu.dp_block">dp_block</a>
                         </li>
                         <li>
+                                <a class="variable" href="#SeamGpu.blur_matrix_max">blur_matrix_max</a>
+                        </li>
+                        <li>
                                 <a class="function" href="#SeamGpu.blur">blur</a>
                         </li>
                         <li>
@@ -322,6 +325,17 @@ top of the band.</p>
     
 
                             </div>
+                            <div id="SeamGpu.blur_matrix_max" class="classattr">
+                                <div class="attr variable">
+            <span class="name">blur_matrix_max</span>
+
+        
+    </div>
+    <a class="headerlink" href="#SeamGpu.blur_matrix_max"></a>
+    
+    
+
+                            </div>
                             <div id="SeamGpu.blur" class="classattr">
                                 <div class="attr function">
             
@@ -405,7 +419,7 @@ textureless windows produce no update - give the correction.</p>
                                 <div class="attr function">
             
         <span class="def">def</span>
-        <span class="name">estimate</span><span class="signature pdoc-code condensed">(<span class="param"><span class="bp">self</span>, </span><span class="param"><span class="n">Ya</span>, </span><span class="param"><span class="n">Yb</span>, </span><span class="param"><span class="n">auto</span><span class="p">:</span> <span class="nb">bool</span></span><span class="return-annotation">) -> <span class="nb">dict</span>:</span></span>
+        <span class="name">estimate</span><span class="signature pdoc-code condensed">(<span class="param"><span class="bp">self</span>, </span><span class="param"><span class="n">Ya</span>, </span><span class="param"><span class="n">Yb</span>, </span><span class="param"><span class="n">auto</span><span class="p">:</span> <span class="nb">bool</span>, </span><span class="param"><span class="n">stage</span><span class="o">=</span><span class="kc">None</span></span><span class="return-annotation">) -> <span class="nb">dict</span>:</span></span>
 
         
     </div>
@@ -424,6 +438,9 @@ it below <code>SEAM_AUTO_PHOTO_T</code>;</li>
 clamped, zeroed when <code>auto</code> finds no parallax;</li>
 <li><code>engaged</code>, <code>photo</code>: 0/1 scalars; <code>pre</code>: the band mismatch.</li>
 </ul>
+
+<p><code>stage</code> (a profile's <code>stage</code> method) times the four parts as
+<code>st.est_photo</code>, <code>st.est_lk</code>, <code>st.est_gate</code> and <code>st.est_up</code>.</p>
 </div>
 
 

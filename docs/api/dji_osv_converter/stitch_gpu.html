@@ -46,6 +46,18 @@
                                 <a class="variable" href="#GpuStitcher.seam_morph">seam_morph</a>
                         </li>
                         <li>
+                                <a class="variable" href="#GpuStitcher.seam_compile">seam_compile</a>
+                        </li>
+                        <li>
+                                <a class="variable" href="#GpuStitcher.seam_threads">seam_threads</a>
+                        </li>
+                        <li>
+                                <a class="variable" href="#GpuStitcher.seam_compiled">seam_compiled</a>
+                        </li>
+                        <li>
+                                <a class="variable" href="#GpuStitcher.seam_compile_error">seam_compile_error</a>
+                        </li>
+                        <li>
                                 <a class="variable" href="#GpuStitcher.single_pass">single_pass</a>
                         </li>
                         <li>
@@ -89,6 +101,12 @@
                         </li>
                         <li>
                                 <a class="function" href="#GpuStitcher.level">level</a>
+                        </li>
+                        <li>
+                                <a class="function" href="#GpuStitcher.seam_submit">seam_submit</a>
+                        </li>
+                        <li>
+                                <a class="function" href="#GpuStitcher.seam_stop">seam_stop</a>
                         </li>
                         <li>
                                 <a class="function" href="#GpuStitcher.stitch_yuv">stitch_yuv</a>
@@ -192,7 +210,7 @@ device changes. Construct only when <code><a href="#available">available()</a></
                             <div id="GpuStitcher.__init__" class="classattr">
                                 <div class="attr function">
             
-        <span class="name">GpuStitcher</span><span class="signature pdoc-code multiline">(<span class="param">	<span class="n">cams</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="n"><a href="calibration.html#CameraMap">dji_osv_converter.calibration.CameraMap</a></span><span class="p">]</span>,</span><span class="param">	<span class="n">band_px</span><span class="p">:</span> <span class="nb">float</span>,</span><span class="param">	<span class="n">width</span><span class="p">:</span> <span class="nb">int</span>,</span><span class="param">	<span class="n">height</span><span class="p">:</span> <span class="nb">int</span>,</span><span class="param">	<span class="n">device</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>,</span><span class="param">	<span class="n">lsc_gain</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="n">numpy</span><span class="o">.</span><span class="n">ndarray</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>,</span><span class="param">	<span class="n">rs_tables</span><span class="o">=</span><span class="kc">None</span>,</span><span class="param">	<span class="n">fisheye_size</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span><span class="mi">3840</span><span class="p">,</span> <span class="mi">3840</span><span class="p">)</span>,</span><span class="param">	<span class="n">input_fmt</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s1">'yuv420p10le'</span>,</span><span class="param">	<span class="n">yuv_range</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s1">'limited'</span>,</span><span class="param">	<span class="nb">compile</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span>,</span><span class="param">	<span class="n">single_pass</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>,</span><span class="param">	<span class="n">lens_interp</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s1">'bilinear'</span>,</span><span class="param">	<span class="n">seam_engine</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>,</span><span class="param">	<span class="n">seam_morph</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s1">'legacy'</span></span>)</span>
+        <span class="name">GpuStitcher</span><span class="signature pdoc-code multiline">(<span class="param">	<span class="n">cams</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="n"><a href="calibration.html#CameraMap">dji_osv_converter.calibration.CameraMap</a></span><span class="p">]</span>,</span><span class="param">	<span class="n">band_px</span><span class="p">:</span> <span class="nb">float</span>,</span><span class="param">	<span class="n">width</span><span class="p">:</span> <span class="nb">int</span>,</span><span class="param">	<span class="n">height</span><span class="p">:</span> <span class="nb">int</span>,</span><span class="param">	<span class="n">device</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>,</span><span class="param">	<span class="n">lsc_gain</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="n">numpy</span><span class="o">.</span><span class="n">ndarray</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>,</span><span class="param">	<span class="n">rs_tables</span><span class="o">=</span><span class="kc">None</span>,</span><span class="param">	<span class="n">fisheye_size</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span><span class="mi">3840</span><span class="p">,</span> <span class="mi">3840</span><span class="p">)</span>,</span><span class="param">	<span class="n">input_fmt</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s1">'yuv420p10le'</span>,</span><span class="param">	<span class="n">yuv_range</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s1">'limited'</span>,</span><span class="param">	<span class="nb">compile</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span>,</span><span class="param">	<span class="n">single_pass</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>,</span><span class="param">	<span class="n">lens_interp</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s1">'bilinear'</span>,</span><span class="param">	<span class="n">seam_engine</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>,</span><span class="param">	<span class="n">seam_morph</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s1">'legacy'</span>,</span><span class="param">	<span class="n">seam_compile</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>,</span><span class="param">	<span class="n">seam_threads</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">0</span></span>)</span>
 
         
     </div>
@@ -219,6 +237,18 @@ syncs a frame, the GPU idle meanwhile), fields applied sparsely.
 (<code>seam_gpu</code>), fields folded into the lens maps' band rows.
 None picks per device (<code>default_seam_engine()</code>).</p>
 
+<p><code><a href="#GpuStitcher.seam_compile">seam_compile</a></code> (device engine): run the seam estimator and the
+seam path as two <code>torch.compile</code> graphs, about 50 kernel launches
+a frame where the eager stack needs about 550. Off by default: the
+fused kernels round differently from the eager ones (differences
+of the order of 1e-3 px in the flow), so the band is close to but
+not bit-identical with the eager engine's. Falls back to eager,
+with a warning and <code><a href="#GpuStitcher.seam_compile_error">seam_compile_error</a></code> set, if it cannot compile.</p>
+
+<p><code><a href="#GpuStitcher.seam_threads">seam_threads</a></code> (device engine): worker threads that run frames'
+seam stacks ahead of their stitch (<code><a href="#GpuStitcher.seam_submit">seam_submit()</a></code>). 0 (the
+default) runs the stack in line. Bit-identical either way.</p>
+
 <p><code><a href="#GpuStitcher.seam_morph">seam_morph</a></code>: which flow moves which lens in the band morph.
 <code>"legacy"</code> (the default: the shipped behaviour) samples lens A at
 <code>p + t0 * f_ab</code> and lens B at <code>p + t1 * f_ba</code>. With
@@ -237,6 +267,50 @@ meet. Kept opt-in because it changes the look of the output.</p>
         
     </div>
     <a class="headerlink" href="#GpuStitcher.seam_morph"></a>
+    
+    
+
+                            </div>
+                            <div id="GpuStitcher.seam_compile" class="classattr">
+                                <div class="attr variable">
+            <span class="name">seam_compile</span>
+
+        
+    </div>
+    <a class="headerlink" href="#GpuStitcher.seam_compile"></a>
+    
+    
+
+                            </div>
+                            <div id="GpuStitcher.seam_threads" class="classattr">
+                                <div class="attr variable">
+            <span class="name">seam_threads</span>
+
+        
+    </div>
+    <a class="headerlink" href="#GpuStitcher.seam_threads"></a>
+    
+    
+
+                            </div>
+                            <div id="GpuStitcher.seam_compiled" class="classattr">
+                                <div class="attr variable">
+            <span class="name">seam_compiled</span>
+
+        
+    </div>
+    <a class="headerlink" href="#GpuStitcher.seam_compiled"></a>
+    
+    
+
+                            </div>
+                            <div id="GpuStitcher.seam_compile_error" class="classattr">
+                                <div class="attr variable">
+            <span class="name">seam_compile_error</span><span class="annotation">: str | None</span>
+
+        
+    </div>
+    <a class="headerlink" href="#GpuStitcher.seam_compile_error"></a>
     
     
 
@@ -415,11 +489,54 @@ waits on the GPU; reading this property fetches them (one sync).</p>
 
 
                             </div>
+                            <div id="GpuStitcher.seam_submit" class="classattr">
+                                <div class="attr function">
+            
+        <span class="def">def</span>
+        <span class="name">seam_submit</span><span class="signature pdoc-code condensed">(<span class="param"><span class="bp">self</span>, </span><span class="param"><span class="n">y0</span>, </span><span class="param"><span class="n">y1</span>, </span><span class="param"><span class="n">seam_flow</span><span class="o">=</span><span class="kc">False</span></span><span class="return-annotation">):</span></span>
+
+        
+    </div>
+    <a class="headerlink" href="#GpuStitcher.seam_submit"></a>
+    
+            <div class="docstring"><p>Start a frame's seam stack on a worker thread; None if not in use.</p>
+
+<p>With <code><a href="#GpuStitcher.seam_threads">seam_threads</a></code> &gt; 0 and the device engine, the caller hands in
+each decoded pair as it arrives and stitches it a few frames later,
+passing the handle back as <code>seam_ahead</code>. The seam stack is a chain
+of several hundred small kernel launches that depends on nothing but
+the frame, so frames' chains can be launched side by side while the
+stitch thread samples and blends an earlier frame. Same kernels on
+the same values in the same order per frame: the output is
+bit-identical to the in-line stitch. The planes are split here, on
+the caller's thread, and kept in the handle for the stitch.</p>
+</div>
+
+
+                            </div>
+                            <div id="GpuStitcher.seam_stop" class="classattr">
+                                <div class="attr function">
+            
+        <span class="def">def</span>
+        <span class="name">seam_stop</span><span class="signature pdoc-code condensed">(<span class="param"><span class="bp">self</span></span><span class="return-annotation">) -> <span class="kc">None</span>:</span></span>
+
+        
+    </div>
+    <a class="headerlink" href="#GpuStitcher.seam_stop"></a>
+    
+            <div class="docstring"><p>Stop the seam worker threads (end of a conversion, or its failure).</p>
+
+<p>Frames not started are dropped; one in flight is a few dozen
+milliseconds of launches and is waited for.</p>
+</div>
+
+
+                            </div>
                             <div id="GpuStitcher.stitch_yuv" class="classattr">
                                 <div class="attr function">
             
         <span class="def">def</span>
-        <span class="name">stitch_yuv</span><span class="signature pdoc-code multiline">(<span class="param">	<span class="bp">self</span>,</span><span class="param">	<span class="n">y0</span><span class="p">:</span> <span class="n">numpy</span><span class="o">.</span><span class="n">ndarray</span>,</span><span class="param">	<span class="n">y1</span><span class="p">:</span> <span class="n">numpy</span><span class="o">.</span><span class="n">ndarray</span>,</span><span class="param">	<span class="n">R</span><span class="p">:</span> <span class="n">numpy</span><span class="o">.</span><span class="n">ndarray</span>,</span><span class="param">	<span class="n">exposure</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>,</span><span class="param">	<span class="n">wb</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>,</span><span class="param">	<span class="n">rs</span><span class="o">=</span><span class="kc">None</span>,</span><span class="param">	<span class="n">seam_flow</span><span class="o">=</span><span class="kc">False</span></span><span class="return-annotation">):</span></span>
+        <span class="name">stitch_yuv</span><span class="signature pdoc-code multiline">(<span class="param">	<span class="bp">self</span>,</span><span class="param">	<span class="n">y0</span><span class="p">:</span> <span class="n">numpy</span><span class="o">.</span><span class="n">ndarray</span>,</span><span class="param">	<span class="n">y1</span><span class="p">:</span> <span class="n">numpy</span><span class="o">.</span><span class="n">ndarray</span>,</span><span class="param">	<span class="n">R</span><span class="p">:</span> <span class="n">numpy</span><span class="o">.</span><span class="n">ndarray</span>,</span><span class="param">	<span class="n">exposure</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>,</span><span class="param">	<span class="n">wb</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>,</span><span class="param">	<span class="n">rs</span><span class="o">=</span><span class="kc">None</span>,</span><span class="param">	<span class="n">seam_flow</span><span class="o">=</span><span class="kc">False</span>,</span><span class="param">	<span class="n">seam_ahead</span><span class="o">=</span><span class="kc">None</span></span><span class="return-annotation">):</span></span>
 
         
     </div>
@@ -496,7 +613,7 @@ writing into a slot when its memory goes.</p>
                                 <div class="attr function">
             
         <span class="def">def</span>
-        <span class="name">stitch_yuv_async</span><span class="signature pdoc-code multiline">(<span class="param">	<span class="bp">self</span>,</span><span class="param">	<span class="n">y0</span><span class="p">:</span> <span class="n">numpy</span><span class="o">.</span><span class="n">ndarray</span>,</span><span class="param">	<span class="n">y1</span><span class="p">:</span> <span class="n">numpy</span><span class="o">.</span><span class="n">ndarray</span>,</span><span class="param">	<span class="n">R</span><span class="p">:</span> <span class="n">numpy</span><span class="o">.</span><span class="n">ndarray</span>,</span><span class="param">	<span class="n">exposure</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>,</span><span class="param">	<span class="n">wb</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>,</span><span class="param">	<span class="n">rs</span><span class="o">=</span><span class="kc">None</span>,</span><span class="param">	<span class="n">seam_flow</span><span class="o">=</span><span class="kc">False</span></span><span class="return-annotation">):</span></span>
+        <span class="name">stitch_yuv_async</span><span class="signature pdoc-code multiline">(<span class="param">	<span class="bp">self</span>,</span><span class="param">	<span class="n">y0</span><span class="p">:</span> <span class="n">numpy</span><span class="o">.</span><span class="n">ndarray</span>,</span><span class="param">	<span class="n">y1</span><span class="p">:</span> <span class="n">numpy</span><span class="o">.</span><span class="n">ndarray</span>,</span><span class="param">	<span class="n">R</span><span class="p">:</span> <span class="n">numpy</span><span class="o">.</span><span class="n">ndarray</span>,</span><span class="param">	<span class="n">exposure</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>,</span><span class="param">	<span class="n">wb</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>,</span><span class="param">	<span class="n">rs</span><span class="o">=</span><span class="kc">None</span>,</span><span class="param">	<span class="n">seam_flow</span><span class="o">=</span><span class="kc">False</span>,</span><span class="param">	<span class="n">seam_ahead</span><span class="o">=</span><span class="kc">None</span></span><span class="return-annotation">):</span></span>
 
         
     </div>
