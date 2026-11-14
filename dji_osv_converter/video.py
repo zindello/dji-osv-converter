@@ -14,6 +14,7 @@ Everything is derived from the OSV; the ffmpeg binary is never invoked.
 
 from __future__ import annotations
 
+import collections
 import logging
 import os
 import queue
@@ -67,11 +68,12 @@ _GPU_CACHE: dict = {}
 
 def _gpu_stitcher(stitcher: "Stitcher360", maps, width, height, lsc, use_rs, gpu_fmt,
                   yuv_range, single_pass, lens_interp, reuse: bool,
-                  seam_engine: str | None = None, seam_morph: str = "legacy"):
+                  seam_engine: str | None = None, seam_morph: str = "legacy",
+                  seam_compile: bool = False, seam_threads: int = 0):
     alpha = 1.0 if lsc is True else (0.0 if not lsc else float(lsc))
     key = (stitcher.geometry_key(), width, height, alpha, bool(use_rs), gpu_fmt,
            yuv_range, bool(single_pass), lens_interp, seam_engine, seam_morph,
-           stitch_gpu.pick_device())
+           bool(seam_compile), int(seam_threads), stitch_gpu.pick_device())
     if reuse and _GPU_CACHE.get("key") == key:
         return _GPU_CACHE["stitcher"]
     g = stitch_gpu.GpuStitcher(
@@ -82,7 +84,8 @@ def _gpu_stitcher(stitcher: "Stitcher360", maps, width, height, lsc, use_rs, gpu
         fisheye_size=(stitcher.calibs[0].width, stitcher.calibs[0].height),
         input_fmt=gpu_fmt, yuv_range=yuv_range,
         single_pass=single_pass, lens_interp=lens_interp,
-        seam_engine=seam_engine, seam_morph=seam_morph)
+        seam_engine=seam_engine, seam_morph=seam_morph,
+        seam_compile=seam_compile, seam_threads=seam_threads)
     if reuse:
         _GPU_CACHE.clear()
         _GPU_CACHE.update(key=key, stitcher=g)
@@ -245,6 +248,7 @@ def convert(input_osv: str | Path, output_mp4: str | Path, *,
             colour_tags: bool = True, enc_inflight_frames: int | None = None,
             single_pass: bool = False, lens_interp: str = "bilinear",
             seam_engine: str | None = None, seam_morph: str = "legacy",
+            seam_compile: bool = False, seam_threads: int = 0,
             reuse: bool = True, compile_cache_dir: str | Path | None = None,
             profile: bool | str = True, progress=None) -> str:
     """Stitch an OSV to an equirectangular 360 MP4 and return the output path.
@@ -325,6 +329,18 @@ def convert(input_osv: str | Path, output_mp4: str | Path, *,
     measurably lowers the band mismatch - it changes the look of the seam
     on parallax frames, so it is opt-in (PERFORMANCE.md, "The morph
     direction").
+
+    ``seam_threads`` (device seam engine, pipeline on): run each frame's
+    seam stack on one of this many worker threads while the stitch thread
+    samples and blends the frame that many places earlier. Same kernels on
+    the same values: the output is bit-identical to ``seam_threads=0``
+    (the default). ``seam_compile`` (device seam engine): run the seam
+    estimator and the seam path as two ``torch.compile`` graphs (about 50
+    kernel launches a frame where the eager stack needs about 550). The
+    fused kernels round differently, so the band differs from the eager
+    engine's at rounding level: opt-in, off by default, and it falls back
+    to eager with a warning where it cannot compile (the profile's
+    ``seam_compiled`` says which ran). PERFORMANCE.md, "Real time".
 
     ``reuse`` (default on) keeps the built rig geometry and the GpuStitcher
     alive across calls in this process, so converting many files from the
@@ -691,12 +707,43 @@ def _give_back(undo: list) -> None:
     undo.clear()
 
 
+def _look_ahead(pairs, submit, n: int, prof):
+    """Yield ``(idx, f0, f1, handle)`` in source order, for the stitch thread.
+
+    With ``n`` seam worker threads, each pair is handed to ``submit`` (the
+    stitcher's ``seam_submit``) as it arrives and yielded ``n`` places
+    later, so its seam stack has that long to be launched; the tail drains
+    at end of stream. A submitted pair lives on in its handle's planes, so
+    its decoded frames (and their pinned slots) are let go at once and the
+    yield carries None for them. ``n`` = 0, or a ``submit`` that declines
+    (returns None), yields each pair as it arrives with no handle.
+    """
+    ahead: collections.deque = collections.deque()
+    while True:
+        with prof.stage("main.idle"):            # waiting for the decoder
+            item = next(pairs, None)
+        if item is None:
+            break
+        idx, f0, f1 = item
+        h = None
+        if n:
+            with prof.stage("main.seam_submit"):
+                h = submit(f0, f1)
+        ahead.append((idx, f0, f1, None) if h is None else (idx, None, None, h))
+        del item, f0, f1
+        if h is not None and len(ahead) <= n:
+            continue
+        yield ahead.popleft()
+    while ahead:
+        yield ahead.popleft()
+
+
 def _convert_run(undo, input_osv, output_mp4, prof, prof_print, *, width, height, start, count,
              codec, bit10, bitrate, bpp, hardware, multiband, exposure, exposure_wb,
              levelling, lsc, seam_flow, audio, spherical, gpu, pipeline, enc_sessions,
              allow_software, enc_options, colour_tags, enc_inflight_frames,
-             single_pass, lens_interp, seam_engine, seam_morph, reuse,
-             compile_cache_dir, progress) -> str:
+             single_pass, lens_interp, seam_engine, seam_morph, seam_compile,
+             seam_threads, reuse, compile_cache_dir, progress) -> str:
     set_compile_cache_dir(compile_cache_dir)
     if codec is None:
         codec = _default_codec(allow_software)
@@ -732,10 +779,15 @@ def _convert_run(undo, input_osv, output_mp4, prof, prof_print, *, width, height
         maps, _ = stitcher.maps_for()
         gpu_stitch = _gpu_stitcher(stitcher, maps, width, height, lsc, use_rs, gpu_fmt,
                                    yuv_range, single_pass, lens_interp, reuse,
-                                   seam_engine=seam_engine, seam_morph=seam_morph)
+                                   seam_engine=seam_engine, seam_morph=seam_morph,
+                                   seam_compile=seam_compile,
+                                   seam_threads=seam_threads)
         # after the threads have stopped: wait for the device, then forget
         # the pinned output slots the failed run still held
         undo.append(("the device", gpu_stitch.abandon_async))
+        # (undone first, being appended last: the seam workers stop before
+        # the device is waited for)
+        undo.append(("the seam threads", gpu_stitch.seam_stop))
         if prof.enabled:
             try:
                 prof.set_device(gpu_stitch.dev)
@@ -809,7 +861,7 @@ def _convert_run(undo, input_osv, output_mp4, prof, prof_print, *, width, height
     # no 8-bit truncation. The CPU path stays 8-bit BGR.
     dec_fmt = gpu_fmt if use_gpu else "bgr24"
 
-    def _stitch(idx, f0, f1, gpu_async=False):
+    def _stitch(idx, f0, f1, gpu_async=False, seam_ahead=None):
         prof.frame_begin()
         with prof.stage("main.levelling"):
             R = stitcher.levelling_for(idx)
@@ -818,7 +870,8 @@ def _convert_run(undo, input_osv, output_mp4, prof, prof_print, *, width, height
                 rs = stitcher.rs_args_for(idx) if use_rs else None
                 fn = gpu_stitch.stitch_yuv_async if gpu_async else gpu_stitch.stitch_yuv
                 return fn(f0, f1, R, exposure=exposure, wb=exposure_wb, rs=rs,
-                          seam_flow=seam_flow)        # (Y, UV) p010, or a handle
+                          seam_flow=seam_flow,        # (Y, UV) p010, or a handle
+                          seam_ahead=seam_ahead)
             return stitcher.stitch(f0, f1, frame=idx, exposure=exposure,
                                    multiband=multiband, flow=bool(seam_flow))
 
@@ -922,13 +975,13 @@ def _convert_run(undo, input_osv, output_mp4, prof, prof_print, *, width, height
                                     alloc=pool.alloc if pool else None),
                          size=PIPELINE_QUEUE_FRAMES)
         undo.append(("the decoder", pairs.close))
-        while True:
-            with prof.stage("main.idle"):            # waiting for the decoder
-                item = next(pairs, None)
-            if item is None:
-                break
-            idx, f0, f1 = item
-            result = _stitch(idx, f0, f1, gpu_async=gpu_async)
+        ahead_n = (gpu_stitch.seam_threads
+                   if use_gpu and not exposure and not use_rs else 0)
+        for idx, f0, f1, h in _look_ahead(
+                pairs, lambda a, b: gpu_stitch.seam_submit(a, b, seam_flow),
+                ahead_n, prof):
+            result = _stitch(idx, f0, f1, gpu_async=gpu_async, seam_ahead=h)
+            f0 = f1 = h = None
             with prof.stage("main.wait"):            # encoder side is behind
                 stages.feed(done, result)
             prof.frame_end()
@@ -936,6 +989,8 @@ def _convert_run(undo, input_osv, output_mp4, prof, prof_print, *, width, height
             if progress:
                 progress(done, n_frames)
         stages.finish()
+        if use_gpu:
+            gpu_stitch.seam_stop()
     else:
         pairs = iter_pairs(input_osv, start=start, count=count,
                            fmt=dec_fmt, hardware=hardware)
@@ -970,7 +1025,13 @@ def _convert_run(undo, input_osv, output_mp4, prof, prof_print, *, width, height
                       lens_interp=lens_interp, seam_flow=seam_flow,
                       seam_engine=getattr(gpu_stitch, "seam_engine", None) if use_gpu else "cpu",
                       seam_morph=seam_morph,
+                      seam_threads=(getattr(gpu_stitch, "seam_threads", 0)
+                                    if use_gpu and pipeline else 0),
+                      seam_compile=bool(use_gpu and getattr(gpu_stitch, "seam_compiled", False)),
                       pipeline=bool(pipeline))
+            err = getattr(gpu_stitch, "seam_compile_error", None) if use_gpu else None
+            if err:
+                prof.note(seam_compile_error=err)
             _profile.publish(prof.finish(), _profile.memory_report(dev), emit=prof_print)
         except Exception as e:                     # noqa: BLE001
             logger.warning("profile: no report (%s: %s)", type(e).__name__, e)

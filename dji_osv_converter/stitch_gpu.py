@@ -127,6 +127,23 @@ class _AsyncPlanes:
         self._slot = None
 
 
+class _SeamAhead:
+    """A frame whose seam stack is running on a worker thread.
+
+    ``planes`` are the frame's split planes (Y0, UV0, Y1, UV1); ``result()``
+    waits for the worker and returns what ``_sp_seam_apply`` takes, or raises
+    what the worker raised.
+    """
+
+    __slots__ = ("planes", "_future")
+
+    def __init__(self, planes, future):
+        self.planes, self._future = planes, future
+
+    def result(self):
+        return self._future.result()
+
+
 class GpuStitcher:
     """GPU-resident remap grids, masks and weights for one OSV geometry.
 
@@ -140,7 +157,8 @@ class GpuStitcher:
                  input_fmt: str = "yuv420p10le", yuv_range: str = "limited",
                  compile: bool = True, single_pass: bool = False,
                  lens_interp: str = "bilinear", seam_engine: str | None = None,
-                 seam_morph: str = "legacy"):
+                 seam_morph: str = "legacy", seam_compile: bool = False,
+                 seam_threads: int = 0):
         """
         ``single_pass``: compose the per-frame levelling with the static lens
         maps so each output pixel samples its fisheye ONCE (see
@@ -163,6 +181,18 @@ class GpuStitcher:
         (:mod:`seam_gpu`), fields folded into the lens maps' band rows.
         None picks per device (:func:`default_seam_engine`).
 
+        ``seam_compile`` (device engine): run the seam estimator and the
+        seam path as two ``torch.compile`` graphs, about 50 kernel launches
+        a frame where the eager stack needs about 550. Off by default: the
+        fused kernels round differently from the eager ones (differences
+        of the order of 1e-3 px in the flow), so the band is close to but
+        not bit-identical with the eager engine's. Falls back to eager,
+        with a warning and ``seam_compile_error`` set, if it cannot compile.
+
+        ``seam_threads`` (device engine): worker threads that run frames'
+        seam stacks ahead of their stitch (:meth:`seam_submit`). 0 (the
+        default) runs the stack in line. Bit-identical either way.
+
         ``seam_morph``: which flow moves which lens in the band morph.
         ``"legacy"`` (the default: the shipped behaviour) samples lens A at
         ``p + t0 * f_ab`` and lens B at ``p + t1 * f_ba``. With
@@ -179,6 +209,14 @@ class GpuStitcher:
         if seam_morph not in ("legacy", "corrected"):
             raise ValueError(f"seam_morph must be 'legacy' or 'corrected', not {seam_morph!r}")
         self.seam_morph = seam_morph
+        if int(seam_threads) < 0:
+            raise ValueError(f"seam_threads must be 0 or more, not {seam_threads!r}")
+        # both serve the device engine only (see _sp_init_gpu, seam_submit)
+        self.seam_compile = bool(seam_compile)
+        self.seam_threads = int(seam_threads)
+        self.seam_compiled = False    # the compiled seam kernels are in use
+        self.seam_compile_error: str | None = None
+        self._seam_pool = None        # worker threads, started by seam_submit
         self.single_pass = bool(single_pass)
         self.lens_interp = lens_interp
         self._sp = None               # single-pass statics, built on first use
@@ -901,6 +939,48 @@ class GpuStitcher:
             grid_band=[g[:, r0:r1].contiguous() for g in self.grid])
         self._seam = SeamGpu(self._sf_inner4, self.w3[0, 0, r0:r1], self._sf_cam0_top,
                              self.y_lo, self.y_hi, dev)
+        self._seam_fns = {"est": self._seam.estimate, "dyn": self._seam.dynamic}
+        self._seam_warm: set = set()
+        if self.seam_compile and self._compile:
+            # One fused graph each for the estimator and the seam path: about
+            # 50 kernels a frame where the eager stack launches about 550
+            # (PERFORMANCE.md, "Real time"). Compiled lazily, on the first
+            # frame; _seam_call falls back to the eager functions for good if
+            # that fails. Not bit-identical to eager (fused float rounding).
+            try:
+                self._seam_fns = {"est": torch.compile(self._seam.estimate),
+                                  "dyn": torch.compile(self._seam.dynamic)}
+                self.seam_compiled = True
+            except Exception as e:           # inductor unavailable
+                self._seam_compile_failed(e)
+        elif self.seam_compile:
+            self._seam_compile_failed(RuntimeError("torch.compile is off for this stitcher"))
+
+    def _seam_compile_failed(self, e: BaseException) -> None:
+        import logging
+        self.seam_compiled = False
+        self.seam_compile_error = f"{type(e).__name__}: {e}"[:400]
+        self._seam_fns = {"est": self._seam.estimate, "dyn": self._seam.dynamic}
+        logging.getLogger(__name__).warning(
+            "seam_compile: the compiled seam kernels are not available (%s); "
+            "running the eager ones", self.seam_compile_error)
+
+    def _seam_call(self, which: str, *args):
+        """The estimator ("est") or the seam path ("dyn"), compiled if asked."""
+        if not self.seam_compiled:
+            return self._seam_fns[which](*args)
+        if which not in self._seam_warm:
+            # One eager call first: it fills the engine's lazy caches (blur
+            # matrices, kernels, the path's diagonals), which the trace
+            # would otherwise walk into (numpy, graph breaks) and then
+            # recompile for as they fill.
+            getattr(self._seam, "estimate" if which == "est" else "dynamic")(*args)
+            self._seam_warm.add(which)
+        try:
+            return self._seam_fns[which](*args)
+        except Exception as e:               # compile or guard failure: eager from here on
+            self._seam_compile_failed(e)
+            return self._seam_fns[which](*args)
 
     def _sp_band_restore(self):
         """Put the static values back into the maps' band rows."""
@@ -917,19 +997,35 @@ class GpuStitcher:
 
     def _sp_seam_gpu(self, Y0, Y1, auto: bool):
         """Run the seam stack on the device and fold it into the maps' band rows."""
-        g, sf, seam = self._spg, self._sf, self._seam
+        self._sp_seam_apply(self._sp_seam_compute(Y0, Y1, auto))
+
+    def _sp_seam_compute(self, Y0, Y1, auto: bool, gpu: bool = True):
+        """The seam stack for one frame: its band fields, nothing written.
+
+        Reads only the frame's two luma planes and statics, so it may run on
+        a worker thread ahead of the frame's stitch (``seam_submit``; then
+        ``gpu=False``: the GPU timeline belongs to the stitch thread).
+        Returns ``(band, [map band of lens 0, of lens 1], stats)`` for
+        :meth:`_sp_seam_apply`.
+        """
+        g, sf = self._spg, self._sf
         r0, r1 = self._sf_rows
         bh, W = r1 - r0, self.W
         gs = lambda img, grid: F.grid_sample(img, grid, mode="bilinear",
                                              align_corners=True, padding_mode="border")
         prof = _profile.active()
-        with prof.stage("st.seam_warp", gpu=True):
+        with prof.stage("st.seam_warp", gpu=gpu):
             # band-only rig warps (bilinear: the detectors were tuned on it)
             Ya = gs(Y0, g["grid_band"][0])
             Yb = gs(Y1, g["grid_band"][1])
-        with prof.stage("st.seam_est", gpu=True):
-            est = seam.estimate(Ya, Yb, auto)
-        with prof.stage("st.seam_fields", gpu=True):
+        if gpu and prof.enabled and not self.seam_compiled:
+            # in line and eager: the estimator's four parts are timed apart
+            # (st.est_*), the same calls in the same order
+            est = self._seam.estimate(Ya, Yb, auto, stage=prof.stage)
+        else:
+            with prof.stage("st.seam_est", gpu=gpu):
+                est = self._seam_call("est", Ya, Yb, auto)
+        with prof.stage("st.seam_fields", gpu=gpu):
             fl = est["flow"]                                         # (2,2,bh,W) px
             fa, fb = ((fl[1:2], fl[0:1]) if self.seam_morph == "corrected"
                       else (fl[0:1], fl[1:2]))
@@ -941,33 +1037,100 @@ class GpuStitcher:
             lut, ramp = est["lut"], sf["ramp"]
             ca = (lut[Ma.clamp(0, 1023).long()] + sp) * ramp
             cb = (lut[Mb.clamp(0, 1023).long()] + sp) * ramp
-        with prof.stage("st.seam_dp", gpu=True):
-            wd, post = seam.dynamic(Ma + ca, Mb - cb, est["engaged"])
-        with prof.stage("st.band_write", gpu=True):
+        with prof.stage("st.seam_dp", gpu=gpu):
+            wd, post = self._seam_call("dyn", Ma + ca, Mb - cb, est["engaged"])
+        with prof.stage("st.seam_band", gpu=gpu):
             band = torch.cat([wd, torch.lerp(-cb, ca, wd)], 1)       # [w, w*ca - (1-w)*cb]
+            mbs = [gs(src, g["src_base"] + o * g["src_norm"])        # (1,C,bh,W)
+                   for src, o in zip(g["src"], (oa, ob))]
+        return band, mbs, [est["pre"], est["photo"], est["engaged"], post]
+
+    def _sp_seam_apply(self, res) -> None:
+        """Write a frame's seam fields into the maps' band rows (stitch thread)."""
+        band, mbs, stats = res
+        g = self._spg
+        r0, r1 = self._sf_rows
+        W = self.W
+        with _profile.active().stage("st.band_write", gpu=True):
             wc = g["wc"]
             wc[:, :, r0:r1, :W] = band
             wc[:, :, r0:r1, W] = band[:, :, :, 0]
-            for mp, src, o in zip(g["maps"], g["src"], (oa, ob)):
-                mb = gs(src, g["src_base"] + o * g["src_norm"])      # (1,C,bh,W)
+            for mp, mb in zip(g["maps"], mbs):
                 mp[:, :, r0:r1, :W] = mb
                 mp[:, :, r0:r1, W] = mb[:, :, :, 0]
             self._band_dirty = True
-        self._seam_stats = {"_dev": [est["pre"], est["photo"], est["engaged"], post]}
+        self._seam_stats = {"_dev": stats}
 
-    def _stitch_single_pass_gpu(self, y0, y1, R: np.ndarray, seam_flow=False):
+    # ---- the seam stack ahead of the stitch, on worker threads ------------
+
+    def seam_submit(self, y0, y1, seam_flow=False):
+        """Start a frame's seam stack on a worker thread; None if not in use.
+
+        With ``seam_threads`` > 0 and the device engine, the caller hands in
+        each decoded pair as it arrives and stitches it a few frames later,
+        passing the handle back as ``seam_ahead``. The seam stack is a chain
+        of several hundred small kernel launches that depends on nothing but
+        the frame, so frames' chains can be launched side by side while the
+        stitch thread samples and blends an earlier frame. Same kernels on
+        the same values in the same order per frame: the output is
+        bit-identical to the in-line stitch. The planes are split here, on
+        the caller's thread, and kept in the handle for the stitch.
+        """
+        if (not seam_flow or self.seam_threads < 1 or self.seam_engine != "gpu"
+                or not self.single_pass):
+            return None
+        if self._sp is None:
+            self._sp_init()
+        prof = _profile.active()
+        with prof.stage("st.split"):           # between frames: host times only
+            Y0, U0, V0 = self._split_yuv(y0)
+            Y1, U1, V1 = self._split_yuv(y1)
+            planes = (Y0, torch.cat([U0, V0], 1), Y1, torch.cat([U1, V1], 1))
+        if self._seam_pool is None:
+            from concurrent.futures import ThreadPoolExecutor
+            prof.share("st.seam_warp", "st.seam_est", "st.seam_fields", "st.seam_dp",
+                       "st.seam_band", "seam.work")
+            self._seam_pool = ThreadPoolExecutor(self.seam_threads,
+                                                 thread_name_prefix="osv-seam")
+        auto = seam_flow == "auto"
+
+        def work():
+            with _profile.active().stage("seam.work"):
+                return self._sp_seam_compute(Y0, Y1, auto, gpu=False)
+
+        return _SeamAhead(planes, self._seam_pool.submit(work))
+
+    def seam_stop(self) -> None:
+        """Stop the seam worker threads (end of a conversion, or its failure).
+
+        Frames not started are dropped; one in flight is a few dozen
+        milliseconds of launches and is waited for.
+        """
+        pool, self._seam_pool = self._seam_pool, None
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=True)
+
+    def _stitch_single_pass_gpu(self, y0, y1, R: np.ndarray, seam_flow=False,
+                                seam_ahead=None):
         """Single-pass stitch with the seam stack on the device (see above)."""
         if self._sp is None:
             self._sp_init()
         prof = _profile.active()
         g = self._spg
-        with prof.stage("st.split", gpu=True):
-            Y0, U0, V0 = self._split_yuv(y0)
-            Y1, U1, V1 = self._split_yuv(y1)
-            UV0, UV1 = torch.cat([U0, V0], 1), torch.cat([U1, V1], 1)
+        if seam_ahead is not None:
+            Y0, UV0, Y1, UV1 = seam_ahead.planes
+        else:
+            with prof.stage("st.split", gpu=True):
+                Y0, U0, V0 = self._split_yuv(y0)
+                Y1, U1, V1 = self._split_yuv(y1)
+                UV0, UV1 = torch.cat([U0, V0], 1), torch.cat([U1, V1], 1)
         with prof.stage("st.level_grid", gpu=True):
             gf = self._level_grid(R)                                 # (1,H,W,2)
-        if seam_flow:
+        if seam_ahead is not None:
+            with prof.stage("st.seam_wait"):                         # the worker is behind
+                res = seam_ahead.result()
+            self._sp_seam_apply(res)
+        elif seam_flow:
             self._sp_seam_gpu(Y0, Y1, auto=(seam_flow == "auto"))
         elif self._band_dirty:
             self._sp_band_restore()
@@ -1139,7 +1302,7 @@ class GpuStitcher:
         wd = g_t * wd + (1.0 - g_t) * wstat
         return self._sp_pad_band((wd - wstat)[None, None])
 
-    def _stitch_single_pass(self, y0, y1, R: np.ndarray, seam_flow=False):
+    def _stitch_single_pass(self, y0, y1, R: np.ndarray, seam_flow=False, seam_ahead=None):
         """One interpolation per lens per output pixel (see the notes above).
 
         The seam fields are applied SPARSELY: only output pixels whose rig
@@ -1150,7 +1313,8 @@ class GpuStitcher:
         nonzero() plus work proportional to the band.
         """
         if self.seam_engine == "gpu":
-            return self._stitch_single_pass_gpu(y0, y1, R, seam_flow=seam_flow)
+            return self._stitch_single_pass_gpu(y0, y1, R, seam_flow=seam_flow,
+                                                seam_ahead=seam_ahead)
         if self._sp is None:
             self._sp_init()
         prof = _profile.active()
@@ -1316,13 +1480,14 @@ class GpuStitcher:
 
     def _stitch_dev(self, y0: np.ndarray, y1: np.ndarray, R: np.ndarray,
                     exposure: bool = False, wb: bool = False, rs=None,
-                    seam_flow=False):
+                    seam_flow=False, seam_ahead=None):
         """The full stitch, minus the device->host fetch: (Y, UV) on-device."""
         if self.single_pass and not exposure and (rs is None or self.rs_tau is None):
             # The exposure matcher and the RS grids work on full rig panos,
             # which the single-pass path never materialises; they fall back
             # to the two-pass stitch (both are off by default).
-            return self._stitch_single_pass(y0, y1, R, seam_flow=seam_flow)
+            return self._stitch_single_pass(y0, y1, R, seam_flow=seam_flow,
+                                            seam_ahead=seam_ahead)
         if rs is not None and self.rs_tau is not None:
             th = torch.from_numpy(np.ascontiguousarray(rs[0])).to(self.dev)
             rs = (th, rs[1], rs[2])
@@ -1361,7 +1526,7 @@ class GpuStitcher:
 
     def stitch_yuv(self, y0: np.ndarray, y1: np.ndarray, R: np.ndarray,
                    exposure: bool = False, wb: bool = False, rs=None,
-                   seam_flow=False):
+                   seam_flow=False, seam_ahead=None):
         """Stitch a 10-bit YUV fisheye pair -> p010le planes (Y, UV) for encode.
 
         ``wb=True`` uses the per-channel white-balance exposure match (matches the
@@ -1375,7 +1540,8 @@ class GpuStitcher:
         blend only.
         """
         return self._pack_p010(*self._stitch_dev(y0, y1, R, exposure, wb, rs,
-                                                 seam_flow=seam_flow))
+                                                 seam_flow=seam_flow,
+                                                 seam_ahead=seam_ahead))
 
     @property
     def async_d2h(self) -> bool:
@@ -1424,7 +1590,7 @@ class GpuStitcher:
 
     def stitch_yuv_async(self, y0: np.ndarray, y1: np.ndarray, R: np.ndarray,
                          exposure: bool = False, wb: bool = False, rs=None,
-                         seam_flow=False):
+                         seam_flow=False, seam_ahead=None):
         """``stitch_yuv``, but the D2H copy runs on a side stream (CUDA only).
 
         The packed planes are copied into pinned host memory by the copy
@@ -1437,7 +1603,7 @@ class GpuStitcher:
         """
         prof = _profile.active()
         Y, UV = self._stitch_dev(y0, y1, R, exposure, wb, rs,
-                                 seam_flow=seam_flow)
+                                 seam_flow=seam_flow, seam_ahead=seam_ahead)
         with prof.stage("st.pack", gpu=True):
             Yp, UVp = self._pack_fused(Y, UV)
             Yd, UVd = Yp.to(torch.uint16), UVp.to(torch.uint16)

@@ -94,6 +94,9 @@ class NullProfile:
     def stage(self, name, gpu=False):
         return _NULL_STAGE
 
+    def share(self, *names):
+        pass
+
     def add(self, name, wall, cpu=0.0):
         pass
 
