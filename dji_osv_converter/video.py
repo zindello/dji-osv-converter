@@ -34,6 +34,21 @@ from . import stitch_gpu
 logger = logging.getLogger(__name__)
 
 
+def mux_session_packet(out, stream, pkt, time_base: Fraction) -> None:
+    """Mux a packet from a standalone encoder session into ``stream``.
+
+    A packet from a ``CodecContext`` that isn't the stream's own carries
+    timestamps in the session's time base (here one tick per frame). The
+    container has usually rewritten the stream's time base by the time the
+    first packet arrives (MP4 picks 1/30000 at 29.97 fps), so the packet's
+    base must be stated or libav writes the frame numbers as raw ticks: a
+    2470-frame clip then claims 30000 fps and lasts 0.08 s.
+    """
+    pkt.stream = stream
+    pkt.time_base = time_base
+    out.mux(pkt)
+
+
 def set_compile_cache_dir(path: str | Path | None) -> None:
     """Point torch.compile's on-disk caches at a persistent directory.
 
@@ -507,11 +522,17 @@ def convert(input_osv: str | Path, output_mp4: str | Path, *,
                     for q in sess_qs:
                         q.put(enc_done)
 
+            # The sessions' own time base: one tick per frame. The muxer
+            # rewrites the stream's time base when the header is written
+            # (MP4: 1/30000 at 29.97), so each packet must say which base
+            # its timestamps are in or they are written as raw ticks.
+            enc_tb = Fraction(fps.denominator, fps.numerator)
+
             def _new_session():
                 ctx = av.CodecContext.create(codec, "w")
                 ctx.width, ctx.height = width, height
                 ctx.pix_fmt = vs.pix_fmt
-                ctx.time_base = vs.time_base
+                ctx.time_base = enc_tb
                 ctx.framerate = fps
                 ctx.bit_rate = vs.bit_rate
                 ctx.options = {"bf": "0", "forced-idr": "1", **enc_opts}
@@ -567,8 +588,7 @@ def convert(input_osv: str | Path, output_mp4: str | Path, *,
                         nonlocal expected
                         while expected in buf:
                             for pkt in buf.pop(expected):
-                                pkt.stream = vs
-                                out.mux(pkt)
+                                mux_session_packet(out, vs, pkt, enc_tb)
                             expected += 1
 
                     while ends < n_sess:
